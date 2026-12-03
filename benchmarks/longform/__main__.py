@@ -26,6 +26,10 @@
     python -m benchmarks.longform transcribe --dataset earnings22 --split dev --engine qwen3asr_large \\
         --max-speech-ms 15000 --min-silence-ms 1000
 
+    # 実時間で流して、字幕が確定するまでの待ちを測る (同じ label のファイルでの記録があれば推定と並べる)
+    python -m benchmarks.longform replay --dataset dipco --split dev --engine qwen3asr_large \
+        --max-speech-ms 15000 --audio-id S02
+
     # EnergyGate を外した記録から、EnergyGate と filter の閾値を変えた結果を計算する (drops.json / drops.md。YODAS2 だけ)
     python -m benchmarks.longform drops --split dev --verify-dir <既定で書き起こした出力先> \\
         --reference-label whispers2t-large-v3-gateoff
@@ -97,6 +101,15 @@ def main(argv: list[str] | None = None) -> int:
         "結果は '<engine>-gateoff' や '<engine>-gate-50db' に分けて保存する",
     )
 
+    r = sub.add_parser("replay", help="CLI の realtime と同じ部品に音声を実時間で流し、字幕が確定するまでの待ちを測る")
+    r.add_argument("--engine", required=True, help="engine id (transcribe と同じ)")
+    _add_common(r, default_split="dev")
+    r.add_argument("--device", choices=("auto", "gpu", "cpu"), default="auto", help="CLI の --device と同じ (既定: auto)")
+    r.add_argument("--audio-dir", type=Path, default=None, help="音声の場所 (既定: データごとの取り出し先)")
+    r.add_argument("--audio-id", action="append", required=True, help="流す音声 (くり返して複数を渡せる)")
+    r.add_argument("--max-speech-ms", type=int, default=None, help="transcribe と同じ (結果は同じ label に分ける)")
+    r.add_argument("--min-silence-ms", type=int, default=None, help="transcribe と同じ")
+
     s = sub.add_parser("score", help="採点して summary.json / summary.md を書く")
     _add_common(s, default_split="test")
     s.add_argument("--labels", default=None, help="採点する ASR (カンマ区切り。既定: out-dir にあるもの全部)")
@@ -139,6 +152,24 @@ def main(argv: list[str] | None = None) -> int:
             device=args.device, force=args.force,
         )
         print(f"done: {dest}")
+        return 0
+
+    if args.command == "replay":
+        from .replay import replay_videos, summarize_replay
+        from .runner import EngineSpec
+
+        by_id = {v.audio_id: v for v in videos}
+        unknown = [a for a in args.audio_id if a not in by_id]
+        if unknown:
+            parser.error(f"--audio-id {unknown[0]!r} is not in {dataset.name} {args.split}")
+        chosen = [by_id[a] for a in dict.fromkeys(args.audio_id)]
+        spec = EngineSpec.parse(args.engine, max_speech_ms=args.max_speech_ms, min_silence_ms=args.min_silence_ms)
+        replay_videos(
+            spec, chosen, dataset=dataset, audio_dir=args.audio_dir or dataset.audio_dir, out_dir=out_dir,
+            device=args.device,
+        )
+        summarize_replay(out_dir / spec.label, chosen)
+        print((out_dir / spec.label / "replay" / "summary.md").read_text(encoding="utf-8"))
         return 0
 
     if args.command == "drops":
