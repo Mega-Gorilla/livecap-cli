@@ -1,4 +1,4 @@
-"""長尺の評価 (YODAS2 の日本語データ、#488)。
+"""長尺の評価 (#488)。データは --dataset で選ぶ (既定: YODAS2 の日本語)。
 
     # 1. 音声を用意する (最終評価用だけなら --split test)
     python scripts/prepare_yodas2_audio.py --split test
@@ -10,11 +10,19 @@
     # 3. 採点して summary.json / summary.md を書く
     python -m benchmarks.longform score --split test
 
+    # 英語 (DiPCo と Earnings-22 は測るものが違うので、別々に書き起こして採点する)
+    python scripts/prepare_dipco_audio.py --tgz <DipCo.tgz> --split dev
+    python -m benchmarks.longform transcribe --dataset dipco --split dev --engine whispers2t:large-v3
+    python -m benchmarks.longform score --dataset dipco --split dev
+    python scripts/prepare_earnings22_audio.py --split dev
+    python -m benchmarks.longform transcribe --dataset earnings22 --split dev --engine whispers2t:large-v3
+    python -m benchmarks.longform score --dataset earnings22 --split dev
+
     # 実験: EnergyGate を外す、VAD の backend を変える (結果は '<engine>-gateoff' などに分けて保存する)
     python -m benchmarks.longform transcribe --split dev --engine qwen3asr --engine-min-rms off
     python -m benchmarks.longform transcribe --split dev --engine qwen3asr --vad silero --engine-min-rms off
 
-    # EnergyGate を外した記録から、EnergyGate と filter の閾値を変えた結果を計算する (drops.json / drops.md)
+    # EnergyGate を外した記録から、EnergyGate と filter の閾値を変えた結果を計算する (drops.json / drops.md。YODAS2 だけ)
     python -m benchmarks.longform drops --split dev --verify-dir <既定で書き起こした出力先> \\
         --reference-label whispers2t-large-v3-gateoff
 """
@@ -26,12 +34,33 @@ import logging
 import sys
 from pathlib import Path
 
-from benchmarks.common.yodas2 import AUDIO_DIR, SPLITS, load_videos
 from livecap_cli.cli import _parse_engine_min_rms
 
+from .datasets import DATASETS, DEFAULT_DATASET, LongformDataset
 from .runner import VAD_BACKENDS
 
 DEFAULT_OUT = Path(__file__).resolve().parents[2] / "benchmark_results" / "longform"
+#: どのデータにもある split の和 (データに無い split は、読んだあとに止める)
+_ALL_SPLITS = tuple(dict.fromkeys(s for d in DATASETS.values() for s in d.splits))
+#: drops が使える data (字幕の時刻と、区間の印 (表記だけ違う区間など) を使う)
+_DROPS_DATASETS = ("yodas2-ja",)
+
+
+def default_out_dir(dataset: LongformDataset, split: str) -> Path:
+    """既定の出力先。YODAS2 日本語は ``benchmark_results/longform/<split>``、ほかは ``.../<dataset>/<split>``。"""
+    return DEFAULT_OUT / dataset.out_subdir / split if dataset.out_subdir else DEFAULT_OUT / split
+
+
+def _add_common(p: argparse.ArgumentParser, *, default_split: str) -> None:
+    p.add_argument(
+        "--dataset", choices=tuple(DATASETS), default=DEFAULT_DATASET,
+        help=f"評価のデータ (既定: {DEFAULT_DATASET})。英語は dipco と earnings22 を別々に測る",
+    )
+    p.add_argument("--split", choices=_ALL_SPLITS, default=default_split, help="dev (調整用) か test (最終評価用)")
+    p.add_argument(
+        "--out-dir", type=Path, default=None,
+        help=f"既定: {DEFAULT_OUT}/<split> (YODAS2 日本語)、{DEFAULT_OUT}/<dataset>/<split> (ほかのデータ)",
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -40,11 +69,10 @@ def main(argv: list[str] | None = None) -> int:
 
     t = sub.add_parser("transcribe", help="CLI と同じ部品で書き起こす")
     t.add_argument("--engine", required=True, help="engine id。whispers2t は 'whispers2t:large-v3' のようにサイズを付けられる")
-    t.add_argument("--split", choices=SPLITS, default="test")
+    _add_common(t, default_split="test")
     t.add_argument("--device", choices=("auto", "gpu", "cpu"), default="auto", help="CLI の --device と同じ (既定: auto)")
-    t.add_argument("--audio-dir", type=Path, default=AUDIO_DIR)
-    t.add_argument("--out-dir", type=Path, default=None, help=f"既定: {DEFAULT_OUT}/<split>")
-    t.add_argument("--force", action="store_true", help="書き起こし済みの動画もやり直す")
+    t.add_argument("--audio-dir", type=Path, default=None, help="音声の場所 (既定: データごとの取り出し先)")
+    t.add_argument("--force", action="store_true", help="書き起こし済みの音声もやり直す")
     t.add_argument(
         "--max-speech-ms", type=int, default=None,
         help="VAD の区間の長さの上限 (ミリ秒、実験用)。既定は CLI と同じ preset の値。結果は '<engine>-max<N>ms' に分けて保存する",
@@ -61,15 +89,13 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     s = sub.add_parser("score", help="採点して summary.json / summary.md を書く")
-    s.add_argument("--split", choices=SPLITS, default="test")
-    s.add_argument("--out-dir", type=Path, default=None, help=f"既定: {DEFAULT_OUT}/<split>")
+    _add_common(s, default_split="test")
     s.add_argument("--labels", default=None, help="採点する ASR (カンマ区切り。既定: out-dir にあるもの全部)")
 
     d = sub.add_parser(
         "drops", help="EnergyGate を外した記録から、EnergyGate と filter の閾値を変えた結果を計算して drops.json / drops.md を書く",
     )
-    d.add_argument("--split", choices=SPLITS, default="dev")
-    d.add_argument("--out-dir", type=Path, default=None, help=f"既定: {DEFAULT_OUT}/<split>")
+    _add_common(d, default_split="dev")
     d.add_argument("--labels", default=None, help="分析する記録 (カンマ区切り。既定: out-dir の EnergyGate を外した記録全部)")
     d.add_argument(
         "--verify-dir", type=Path, default=None,
@@ -81,9 +107,16 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     args = parser.parse_args(argv)
+    dataset = DATASETS[args.dataset]
+    if args.split not in dataset.splits:
+        parser.error(f"--dataset {dataset.name} has no split {args.split!r} (choose from {', '.join(dataset.splits)})")
+    if args.command == "drops" and dataset.name not in _DROPS_DATASETS:
+        parser.error(
+            f"drops supports only {', '.join(_DROPS_DATASETS)}: it uses the caption times and the marks of the captions"
+        )
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    out_dir = args.out_dir or DEFAULT_OUT / args.split
-    videos = load_videos(args.split)
+    out_dir = args.out_dir or default_out_dir(dataset, args.split)
+    videos = dataset.load(args.split)
 
     if args.command == "transcribe":
         from .runner import EngineSpec, transcribe_videos
@@ -92,7 +125,8 @@ def main(argv: list[str] | None = None) -> int:
             args.engine, max_speech_ms=args.max_speech_ms, vad=args.vad, engine_min_rms=args.engine_min_rms,
         )
         dest = transcribe_videos(
-            spec, videos, audio_dir=args.audio_dir, out_dir=out_dir, device=args.device, force=args.force,
+            spec, videos, dataset=dataset, audio_dir=args.audio_dir or dataset.audio_dir, out_dir=out_dir,
+            device=args.device, force=args.force,
         )
         print(f"done: {dest}")
         return 0
@@ -114,7 +148,7 @@ def main(argv: list[str] | None = None) -> int:
     if not labels:
         print(f"no transcriptions in {out_dir}", file=sys.stderr)
         return 1
-    summarize(out_dir, labels, videos, split=args.split)
+    summarize(out_dir, labels, videos, split=args.split, dataset=dataset)
     print((out_dir / "summary.md").read_text(encoding="utf-8"))
     return 0
 

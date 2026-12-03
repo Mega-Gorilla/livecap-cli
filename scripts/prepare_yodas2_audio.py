@@ -27,37 +27,27 @@ import io
 import re
 import sys
 import tarfile
-from math import gcd
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
+from benchmarks.common.audio_files import write_16k_mono  # noqa: E402
 from benchmarks.common.yodas2 import AUDIO_DIR, SPLITS, Yodas2Video, load_videos  # noqa: E402
 
 REPO = "espnet/yodas2"
 #: このデータを作ったときに shard を取った版。既定の ``main`` は後で変わりうるので固定する
 REVISION = "631fc446cb1a41ee93a1d390a167c6e08c2597a3"
-TARGET_RATE = 16000
 #: tar の中の名前は使わず、一覧の ID と照らす。出力先は ID から作る (tar の中のパスに左右されない)
 SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{6,20}$")
 
 
 def convert(raw: bytes, dest: Path) -> float:
     """WAV を 16 kHz・モノラル・16 bit にして書く。音量は変えない。長さ (秒) を返す。"""
-    import numpy as np
     import soundfile as sf
-    from scipy.signal import resample_poly
 
     audio, rate = sf.read(io.BytesIO(raw), dtype="float32", always_2d=True)
-    mono = audio.mean(axis=1)
-    if rate != TARGET_RATE:
-        g = gcd(TARGET_RATE, rate)
-        mono = resample_poly(mono, TARGET_RATE // g, rate // g)
-    tmp = dest.with_suffix(".tmp.wav")
-    sf.write(tmp, np.clip(mono, -1.0, 1.0), TARGET_RATE, subtype="PCM_16")
-    tmp.replace(dest)
-    return len(mono) / TARGET_RATE
+    return write_16k_mono(audio, rate, dest)
 
 
 def extract(archive: Path, wanted: dict[str, Yodas2Video], out_dir: Path) -> set[str]:

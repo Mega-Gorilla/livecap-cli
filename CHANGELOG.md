@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 | **日本語の VAD の区間を最長 15 秒で区切るようにした** — これまで上限が無く、配信のような長い音声では区間が数分に伸びて言葉が落ち、確定した字幕も数分出なかった。調整用の長尺 (5.9 時間) で `parakeet_ja` の CER が 34.8% から約 25% になる。ファイル書き起こしとリアルタイムの両方 | Changed | [#488] |
 | **長尺の評価 (`python -m benchmarks.longform`) を追加し、日本語の 6 つの ASR を測った** — CLI と同じ部品で書き起こし、口ぐせを除いた CER で採点する。日本語の VAD の区間を最長 15 秒にした既定で、最良は Whisper large-v3 11.5% / Qwen3-ASR 1.7B 12.6%、Whisper base は 38.3% | Added | [#488] |
 | **配信に近い長い音声の評価データ (日本語) を追加** — YODAS2 (CC BY 3.0) の字幕 77 本 (最終評価用 5.7 時間、調整用 9.9 時間)。音声は含めず、script で取得する | Added | [#488] |
+| **英語の長尺の評価データ (DiPCo / Earnings-22) を追加し、長尺の評価で `--dataset` を選べるようにした** — DiPCo (4 人の会話、5.3 時間) と Earnings-22 subset10 (決算説明会、11.1 時間) を別々に WER で採点する。一覧と SHA-256 だけを置き、音声と書き起こしは script で取得する。日本語の採点と集計は変わらない | Added | [#488] |
 | ベンチマークに、誤りの内訳 (置換・脱落・挿入) と、口ぐせ・数字・読みをそろえて比べた値を追加 — 既存の CER / WER は変わらない | Added | [#488] |
 | **Qwen3-ASR 1.7B (`qwen3asr_large`) を追加** — 0.6B より高精度 (LibriSpeech clean 2.11 → 1.63、MLS 13.19 → 8.55)。既定 / 推奨は 0.6B のまま | Added | [#470] |
 | **HF の分割重み (`model.safetensors.index.json` + shard) を正本として扱えるようになった** — shard が 1 本でも欠けた dir は正本にしない | Added | [#470] |
@@ -98,6 +99,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `benchmarks/data/yodas2/ATTRIBUTION.md`: 出典、ライセンス、手を加えた内容、削除の依頼の窓口。動画は YODAS2 の仮の ID で示す (元の YouTube の ID は配布元が公開していない)
 - **限界**: 人が聞いて確かめたのは一部 (最終評価用で 4,146 区間のうち 154 区間)。ゲーム実況はほとんど無い (全体で 1 本)。日本語だけ。時刻を使う評価には使えない。詳しくは [`docs/guides/benchmark/yodas2-longform-dataset.md`](docs/guides/benchmark/yodas2-longform-dataset.md) の 6 章
 - **Migration**: 不要。既存のベンチマークは変わらない。このデータで全部の ASR を測り直すのは、別の変更で行う
+
+#### 英語の長尺の評価データ (DiPCo / Earnings-22) を追加し、長尺の評価で `--dataset` を選べるようにした ([#488])
+
+- **Before**: 長尺の評価 (`python -m benchmarks.longform`) は YODAS2 の日本語だけだった。英語の長い音声で、VAD の区間の長さの上限などを確かめる手段が無かった
+- **After**: 英語の 2 つのデータを足し、`transcribe` / `score` / `drops` に `--dataset` (`yodas2-ja` が既定、`dipco`、`earnings22`) を足した
+  - **DiPCo** (`benchmarks/data/dipco/`、CDLA-Permissive-1.0): 4 人の食事会の会話。1 回ごとに参加者 4 人の近くのマイクの音を足して 1 本にする (音量は変えない)。`dev` は公式の dev 5 回 (2.73 時間)、`test` は公式の eval 5 回 (2.60 時間)。正解は全部の発話を開始時刻の順に並べたもの。`scripts/prepare_dipco_audio.py` が `DipCo.tgz` (Zenodo、13.4 GB) から取り出す
+  - **Earnings-22 subset10** (`benchmarks/data/earnings22/`): 5 か国の決算説明会 10 本。国ごとに ID の小さい方を `dev` (5.72 時間)、大きい方を `test` (5.41 時間) にする。`scripts/prepare_earnings22_audio.py` が、`revdotcom/speech-datasets` の固定した commit から mp3 と正解を取る。正解の書き起こしは CC BY-SA 4.0 なので、リポジトリに入れない。音声の利用条件は元のリポジトリに書かれていない
+  - リポジトリに置くのは一覧と、元のファイルの SHA-256 だけ。取り出しの script は、取ったファイルを SHA-256 と照らし、違えば止まる。`DipCo.tgz` は、大きさと MD5 が Zenodo の値と合ったときだけ完成品にする (途中で切れたら `.part` のまま残し、次に続きから取る)
+  - 用意した音声は、16 kHz・モノラル・16 bit の WAV で、長さが一覧と合うか (DiPCo はサンプル数まで、Earnings-22 は mp3 の復号の違いの分として 0.5 秒まで) を確かめる (`benchmarks.common.audio_files.prepared_wav_problem()`)。取り出しの script は合わない音声を作り直し、`transcribe` は合わない音声があれば始める前に止まる (壊れた音声や別の音声を書き起こして、一覧の長さで RTF を出さないように)
+  - 採点は、Whisper の英語の正規化をかけた WER を主の値にし、まとまり (DiPCo は参加者の組、Earnings-22 は国) ごとの平均も並べる。2 つのデータは測るものが違うので、別々に採点する。書き起こしに無い話し声の印 (`[unintelligible]`、`<inaudible>` など) は、日本語の採点から外す区間と同じく `count_errors_in_parts()` で採点しない。それ以外の印 (`[noise]` など) は消し、知らない印があれば読み込みで止まる
+  - 英語の主の値 (`plain-strict`) は、印のところで ASR が余分に出した語を挿入として数える (`count_errors_in_parts()` に足した `strict_insertions=True`)。印に接する挿入を数えない値 (`plain`、日本語と同じ扱い) も表に並べる。印に当たったかは時刻ではなく文の上の並びで決まるので、数えないと別の時刻に出た余分な語まで上限なく数えず (少なめ)、数えると印の話し声を書き起こした分も数える (多め)。2 つの差が、印の扱いで値が動きうる幅
+  - 書き起こしは、データの言語を CLI の `--language` として渡す (VAD の preset もその言語のもの)。結果は `benchmark_results/longform/<dataset>/<split>/` に書く (YODAS2 日本語は今までどおり `benchmark_results/longform/<split>/`)。`run.json` と `summary.json` にデータの名前 (`dataset`) を、`summary.json` に言語 (`language`) を足した。`drops` は YODAS2 日本語だけ
+  - 決まり (音声の作り方、正解の作り方、split、採点) は、評価の結果を見る前に決めて固定した。正解そのものを書き起こしとして採点すると、4 つの split とも誤り 0 になることを確かめた
+  - 日本語の採点と集計は変わらない。英語を足す前のコードで作った `summary.md` / `summary.json` と比べるテストを足した (`summary.md` は同じ文面、`summary.json` は足した 2 つの key のほかは同じ値)
+- **限界**: どちらも 1 split に 5 本。DiPCo では、重なった発話を ASR が正解と違う順に出すと誤りに数える (話者ごとに分けた WER は出さない)。Earnings-22 の国ごとの値は 1 本の値。印の扱いは近似 (正解の印 1 つにつき 3 語を入れた書き起こしで、主の値は DiPCo の `dev` で 5.09 ポイント上がる)。詳しくは [`docs/guides/benchmark/english-longform-dataset.md`](docs/guides/benchmark/english-longform-dataset.md) の 5・6 章
+- **Migration**: CLI の使い方は変わらない (`--dataset` の既定は今までの YODAS2 日本語)。`benchmarks.longform` を Python から呼ぶときは、`transcribe_videos()` と `summarize()` に `dataset=` (`benchmarks.longform.datasets.DATASETS["yodas2-ja"]` など)、`score_engine()` に `lang=` を渡す (どれも必須にした。データの言語と違う採点が黙って混ざらないように)。今までの日本語の記録は、そのまま再開も採点もできる (`dataset` は設定の識別子に入らない)
 
 #### ベンチマークに、誤りの内訳と、口ぐせ・数字・読みをそろえた値を追加 ([#488])
 

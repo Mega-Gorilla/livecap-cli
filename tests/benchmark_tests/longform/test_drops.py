@@ -31,11 +31,15 @@ from benchmarks.longform.drops import (  # noqa: E402
     gate_off_labels,
     simulate,
 )
+from benchmarks.longform.datasets import DATASETS  # noqa: E402
 from benchmarks.longform.runner import EngineSpec, SegmentDetail, transcribe_videos  # noqa: E402
 from livecap_cli import cli  # noqa: E402
 from livecap_cli.engines.base_engine import EngineConfidence, TranscriptionResult  # noqa: E402
 
 RATE = 16000
+
+YODAS2 = DATASETS["yodas2-ja"]
+
 #: 区間の長さ (秒) ごとの ASR の出力と avg_logprob。0.8 秒の区間は自信が無い (この engine には既定の -1.0 が効く)
 OUTPUTS = {0.6: ("こんにちは", -0.1), 0.8: ("ありがとう", -2.0), 1.3: ("えー", -0.1)}
 
@@ -91,8 +95,8 @@ def _setup(tmp_path: Path, fake_cli) -> tuple[Path, Path, list[Yodas2Video]]:
         _video("BBBBBBBBBBB", ((0.0, 0.6, "こんにちは"),)),
     ]
     out_dir, verify_dir = tmp_path / "out", tmp_path / "verify"
-    transcribe_videos(EngineSpec.parse("qwen3asr", engine_min_rms=-math.inf), videos, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
-    transcribe_videos(EngineSpec("qwen3asr"), videos[:1], audio_dir=audio_dir, out_dir=verify_dir, device="cpu")
+    transcribe_videos(EngineSpec.parse("qwen3asr", engine_min_rms=-math.inf), videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+    transcribe_videos(EngineSpec("qwen3asr"), videos[:1], dataset=YODAS2, audio_dir=audio_dir, out_dir=verify_dir, device="cpu")
     return out_dir, verify_dir, videos
 
 
@@ -216,14 +220,14 @@ def test_verification_needs_the_same_audio_and_the_default_settings(tmp_path: Pa
     other_audio.mkdir()
     sf.write(other_audio / "AAAAAAAAAAA.wav", 0.2 * np.ones(3 * RATE, dtype=np.float32), RATE, subtype="PCM_16")
     other = tmp_path / "verify-other-audio"
-    transcribe_videos(EngineSpec("qwen3asr"), videos[:1], audio_dir=other_audio, out_dir=other, device="cpu")
+    transcribe_videos(EngineSpec("qwen3asr"), videos[:1], dataset=YODAS2, audio_dir=other_audio, out_dir=other, device="cpu")
     verify = analyze_label(source, videos, verify_dir=other / "qwen3asr")[0]["verify"]
     assert verify["status"] == "not_comparable" and "outcome_mismatches" not in verify
     assert any("audio differs" in p for p in verify["problems"])
 
     # EnergyGate が既定と違う (-50 dBFS)
     gate = tmp_path / "verify-gate"
-    transcribe_videos(EngineSpec.parse("qwen3asr", engine_min_rms=-50.0), videos[:1], audio_dir=tmp_path / "audio", out_dir=gate, device="cpu")
+    transcribe_videos(EngineSpec.parse("qwen3asr", engine_min_rms=-50.0), videos[:1], dataset=YODAS2, audio_dir=tmp_path / "audio", out_dir=gate, device="cpu")
     verify = analyze_label(source, videos, verify_dir=gate / "qwen3asr-gate-50db")[0]["verify"]
     assert verify["status"] == "not_comparable" and "not the CLI default" in verify["problems"][0]
 
@@ -252,7 +256,7 @@ def test_verification_without_comparable_segments_is_not_reported_as_compared(
     # 長さは同じ (ASR の出力も同じ) だが、時刻のずれた区間
     monkeypatch.setattr(cli, "_build_file_segmenter", lambda args: (lambda audio, sr: [(0.1, 0.7), (0.7, 1.5), (1.6, 2.9)]))
     shifted = tmp_path / "verify-shifted"
-    transcribe_videos(EngineSpec("qwen3asr"), videos[:1], audio_dir=tmp_path / "audio", out_dir=shifted, device="cpu")
+    transcribe_videos(EngineSpec("qwen3asr"), videos[:1], dataset=YODAS2, audio_dir=tmp_path / "audio", out_dir=shifted, device="cpu")
     verify = analyze_label(out_dir / "qwen3asr-gateoff", videos, verify_dir=shifted / "qwen3asr")[0]["verify"]
     assert verify == {
         "status": "no_segments", "videos": ["AAAAAAAAAAA"], "compared_videos": [], "spans_differ": ["AAAAAAAAAAA"],
@@ -264,7 +268,7 @@ def test_analyzed_run_may_have_the_filter_off(tmp_path: Path, fake_cli, monkeypa
     _, verify_dir, videos = _setup(tmp_path, fake_cli)
     monkeypatch.setenv("LIVECAP_CONFIDENCE_FILTER", "off")
     source_dir = tmp_path / "filter-off"
-    dest = transcribe_videos(EngineSpec.parse("qwen3asr", engine_min_rms=-math.inf), videos, audio_dir=tmp_path / "audio", out_dir=source_dir, device="cpu")
+    dest = transcribe_videos(EngineSpec.parse("qwen3asr", engine_min_rms=-math.inf), videos, dataset=YODAS2, audio_dir=tmp_path / "audio", out_dir=source_dir, device="cpu")
     monkeypatch.delenv("LIVECAP_CONFIDENCE_FILTER")
     result = analyze_label(dest, videos, verify_dir=verify_dir / "qwen3asr")[0]
     assert result["self_check"]["outcome_mismatches"] == 0  # 記録の設定 (filter off) では、自信の無い区間も残る

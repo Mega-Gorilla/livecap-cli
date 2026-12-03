@@ -7,15 +7,15 @@ import statistics
 from pathlib import Path
 from typing import Sequence
 
-from benchmarks.common.yodas2 import Yodas2Video
-
+from .datasets import LongformDataset
+from .recording import LongformRecording
 from .runner import _read_record, load_hypotheses
-from .scoring import CONDITIONS, MAIN_CONDITION, score_engine
+from .scoring import score_engine
 
 __all__ = ["summarize"]
 
 
-def _speed(run_dir: Path, videos: Sequence[Yodas2Video]) -> dict:
+def _speed(run_dir: Path, videos: Sequence[LongformRecording]) -> dict:
     elapsed = duration = 0.0
     drops: dict[str, int] = {}
     seg_secs: list[float] = []
@@ -67,66 +67,80 @@ def _pct(x: float) -> str:
     return f"{x * 100:.2f}"
 
 
-def summarize(out_dir: Path, labels: Sequence[str], videos: Sequence[Yodas2Video], *, split: str) -> dict:
-    """``labels`` の ASR を採点し、``out_dir/summary.json`` と ``out_dir/summary.md`` を書く。"""
+def summarize(
+    out_dir: Path,
+    labels: Sequence[str],
+    videos: Sequence[LongformRecording],
+    *,
+    split: str,
+    dataset: LongformDataset,
+) -> dict:
+    """``labels`` の ASR を ``dataset`` の決まりで採点し、``out_dir/summary.json`` と ``out_dir/summary.md`` を書く。"""
+    main = dataset.main_condition
     results: dict[str, dict] = {}
     for label in labels:
         run_dir = out_dir / label
         hyps = load_hypotheses(run_dir, videos)
-        scores = {c.key: score_engine(videos, hyps, c) for c in CONDITIONS}
+        scores = {c.key: score_engine(videos, hyps, c, lang=dataset.language) for c in dataset.conditions}
         results[label] = {"speed": _speed(run_dir, videos), "scores": {k: s.to_dict() for k, s in scores.items()}}
 
     hours = sum(v.duration_sec for v in videos) / 3600
     speakers = sorted({v.speaker for v in videos})
     summary = {
+        "dataset": dataset.name,
+        "language": dataset.language,
         "split": split,
         "videos": len(videos),
         "speakers": len(speakers),
         "hours": round(hours, 2),
-        "main_condition": MAIN_CONDITION.key,
+        "main_condition": main.key,
         "results": results,
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
 
-    ranked = sorted(labels, key=lambda lb: results[lb]["scores"][MAIN_CONDITION.key]["pooled"]["rate"])
+    metric, label_s = dataset.metric, dataset.speaker_label
+    extra = dataset.extra_columns
+    ranked = sorted(labels, key=lambda lb: results[lb]["scores"][main.key]["pooled"]["rate"])
     lines = [
-        f"# 長尺の評価: YODAS2 日本語 `{split}` ({len(videos)} 本、{len(speakers)} 人、{hours:.1f} 時間)",
+        f"# 長尺の評価: {dataset.title} `{split}` ({len(videos)} 本、{len(speakers)} {dataset.speaker_unit}、{hours:.1f} 時間)",
         "",
-        f"主の値は `{MAIN_CONDITION.key}` (片方にしか無い口ぐせを数えない、表記だけ違う区間を除く) の CER (%)。"
-        "全体は誤りの総数 ÷ 正解の総文字数、話者平均は話者ごとの CER の平均。",
+        f"主の値は `{main.key}` ({dataset.condition_note}) の {metric} (%)。"
+        f"全体は誤りの総数 ÷ 正解の総{dataset.unit}数、{label_s}平均は{dataset.speaker_note}ごとの {metric} の平均。",
         "",
-        "| ASR | CER | 置換 | 脱落 | 挿入 | 話者平均 | そのまま | 数字をそろえる | 読みで比べる | RTF | 読み込み (秒) | GPU (torch, MB) | 区間の長さ (中央 / 最長, 秒) |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        f"| ASR | {metric} | 置換 | 脱落 | 挿入 | {label_s}平均 | "
+        + "".join(f"{head} | " for head, _ in extra)
+        + "RTF | 読み込み (秒) | GPU (torch, MB) | 区間の長さ (中央 / 最長, 秒) |",
+        "|---|" + "---:|" * (9 + len(extra)),
     ]
     for label in ranked:
         sc = results[label]["scores"]
-        main = sc[MAIN_CONDITION.key]
-        p = main["pooled"]
+        p = sc[main.key]["pooled"]
         n = p["reference_length"]
         sp = results[label]["speed"]
         gpu = sp["peak_gpu_reserved_mb"]
         lines.append(
             f"| `{label}` | **{_pct(p['rate'])}** | {_pct(p['substitutions'] / n)} | {_pct(p['deletions'] / n)} | "
-            f"{_pct(p['insertions'] / n)} | {_pct(main['speaker_mean_rate'])} | "
-            f"{_pct(sc['plain']['pooled']['rate'])} | {_pct(sc['digits']['pooled']['rate'])} | "
-            f"{_pct(sc['kana']['pooled']['rate'])} | {sp['rtf']:.3f} | {sp['load_sec']} | "
+            f"{_pct(p['insertions'] / n)} | {_pct(sc[main.key]['speaker_mean_rate'])} | "
+            + "".join(f"{_pct(sc[key]['pooled']['rate'])} | " for _, key in extra)
+            + f"{sp['rtf']:.3f} | {sp['load_sec']} | "
             f"{'' if gpu is None else round(gpu)} | {sp['segment_sec_median']:.1f} / {sp['segment_sec_max']:.0f} "
             f"({'VAD' if sp['segment_basis'] == 'vad' else '出力'}) |"
         )
+    heads = "".join(f"「{head}」" for head, _ in extra)
     lines += [
         "",
-        "「そのまま」「数字をそろえる」「読みで比べる」は、表記だけ違う区間も含めた値。"
-        "GPU は torch が確保した量の最大で、CTranslate2 (whispers2t) や ONNX Runtime の分は数えない。"
+        (f"{heads}は、{dataset.extra_note}" if extra else "")
+        + "GPU は torch が確保した量の最大で、CTranslate2 (whispers2t) や ONNX Runtime の分は数えない。"
         "区間の長さは、全部の動画に VAD の区間ごとの記録 (`vad_segments`) があれば落ちた区間も含めた VAD の区間 (VAD)、"
         "1 本でも無ければ ASR の出力の残った区間 (出力) の長さ。",
         "",
-        f"## 話者ごとの CER (`{MAIN_CONDITION.key}`、%)",
+        f"## {label_s}ごとの {metric} (`{main.key}`、%)",
         "",
         "| ASR | " + " | ".join(speakers) + " |",
         "|---|" + "---:|" * len(speakers),
     ]
     for label in ranked:
-        by = results[label]["scores"][MAIN_CONDITION.key]["by_speaker"]
+        by = results[label]["scores"][main.key]["by_speaker"]
         lines.append(f"| `{label}` | " + " | ".join(_pct(by[s]["rate"]) for s in speakers) + " |")
     lines += [
         "", "## drop の内訳 (EnergyGate / confidence filter で落ちた区間の数と、その長さの合計)", "",

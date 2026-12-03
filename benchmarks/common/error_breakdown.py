@@ -25,7 +25,7 @@ variant     何をそろえてから比べるか
 ``digits`` と ``kana`` は ``kanjize`` と ``pykakasi`` (どちらも dev の依存) を使う。使うときだけ読み込む。
 
 正解の一部 (聞き取れない区間など) を採点から外すときは :func:`count_errors_in_parts` を使う。ASR の出力を
-時刻で切らずに正解の全体と突き合わせ、外す区間に当たった誤りだけを数えない。
+時刻で切らずに正解の全体と突き合わせ、外す区間に当たった誤りだけを数えない (文の上の並びで決める。時刻では決めない)。
 """
 
 from __future__ import annotations
@@ -169,6 +169,7 @@ def count_errors_in_parts(
     lang: str,
     variant: str = "plain",
     speaker_labels: Iterable[str] = (),
+    strict_insertions: bool = False,
 ) -> ErrorCounts:
     """正解の一部を採点から外して数える :func:`count_errors`。
 
@@ -176,9 +177,13 @@ def count_errors_in_parts(
     外す区間に当たった誤りだけを数えない。
 
     - 置換・脱落: 外す区間の文字なら数えない。正解の長さにも入れない
-    - 挿入: 前後どちらかの文字が外す区間なら数えない (外す区間の言葉が多めに出たものとみなす)
+    - 挿入: 前後どちらかの文字が外す区間なら数えない (外す区間の言葉が多めに出たものとみなす)。
+      ``strict_insertions`` なら数える (外す区間に当たって数えないのは、外す区間の単位の数までになる)
 
-    ASR の出力を時刻で切って外すのと違い、ASR がどう区切ったか (VAD の区間の長さ) に結果が依らない。
+    ASR の出力を時刻で切って外すのと違い、ASR がどう区切ったか (VAD の区間の長さ) に結果が依らない。その代わり、
+    外す区間に接するかは文の上の並びで決まり、時刻を見ない。``strict_insertions`` でなければ、外す区間とは別の時刻に
+    ASR が出した余分な語も、並びの上で外す区間に接すれば、数に上限なく数えない (少なめに出る)。``strict_insertions``
+    なら、ASR が外す区間の話し声を正解の単位より多く書き起こした分を、挿入として数える (多めに出る)。
     外す区間が無ければ :func:`count_errors` と同じ結果になる (区間ごとに正規化してつなぐ。字幕の区間の
     境目をまたぐ正規化は無い)。
 
@@ -222,8 +227,8 @@ def count_errors_in_parts(
                 else:
                     dels += end - start
         elif kind == "insert":
-            touches_unscored = (ref_start > 0 and not scored[ref_start - 1]) or (
-                ref_start < len(ref_units) and not scored[ref_start]
+            touches_unscored = not strict_insertions and (
+                (ref_start > 0 and not scored[ref_start - 1]) or (ref_start < len(ref_units) and not scored[ref_start])
             )
             if not touches_unscored and not (forgive and _is_unmatched_filler(hyp_units, hyp_start, hyp_end)):
                 ins += hyp_end - hyp_start
