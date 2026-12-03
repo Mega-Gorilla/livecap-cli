@@ -45,6 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 | **WhisperS2T で、長い区間の書き起こしの後ろが黙って消えていた問題を修正し、WhisperS2T の VAD を使わないようにした** — WhisperS2T は区間を最長 29 秒ずつの部分に分けて返すが、engine は最初の部分しか使っていなかった。英語の決算説明会 (66 分) で 1,515 語が消えていて、直すと CLI の WER は 23.00% から 10.74% になる (`--vad off` では 99.35% から 9.94%)。部分が 2 つ以上のときは、confidence filter が部分ごとに判定し、捨てる部分の文だけを除く。VAD は LiveCap だけが行うので、LiveCap の VAD の上に重ねていた WhisperS2T の VAD をやめ、選択肢 `use_vad` を消した (渡すと `TypeError`)。日本語は区間を最長 15 秒にしているので、この欠けの影響は小さい | Fixed | [#518] |
 | **Python 3.10 のサポートをやめた (3.11 / 3.12 が必要)** — Python 3.10 は upstream のサポートが 2026-10 に終わり、transformers 5 系 (5.21 以降) と torch の最新も 3.11 以上を要求する | Removed | [#471] |
 | 開発: Claude Code のセッションを git worktree で並べて動かす手順を `CLAUDE.md` に書き、`.worktreeinclude` と `.gitignore` を整えた | Documentation | — |
+| 開発: Linux の GPU runner (Ubuntu-Desktop) の手引きを、linger を有効にした運用 (電源投入時に runner と Desktop Commander が起動する) に合わせた | Documentation | — |
 | YODAS2 から作る長尺の評価データについて、元のデータの問題点と、手を加えた内容・残る限界を説明する文書を追加 | Documentation | [#488] |
 
 ### Added
@@ -352,6 +353,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **追加**: `CLAUDE.md` に "Parallel Sessions (git worktrees)" の節。セッションはリポジトリの直下から Worktree を有効にして始める (リポジトリでないフォルダでは worktree を作れず、共有のフォルダを編集してしまう)、1 つの作業に 1 つのセッション・ブランチ・PR、worktree からのテストの動かし方 (本体の venv を worktree の直下から `python -m pytest` で使う)、`git stash` を使わない、マージ後の片付け
 - **追加**: `.worktreeinclude` (worktree へ `.claude/settings.local.json` を写す)。`.gitignore` に `.claude/worktrees/`
+- 実行時の動作は変わらない
+
+#### 開発: Linux の GPU runner の手引きを、linger を有効にした運用に合わせる
+
+- **変更**: [`docs/development/self-hosted-runners.md`](docs/development/self-hosted-runners.md) の「注意」。Ubuntu-Desktop で `loginctl enable-linger` を有効にした (Desktop Commander を電源投入時につなぐため) ので、user service の runner も電源を入れるとログインなしで起動し、ログアウトしても動き続ける。以前は「ログインしている間だけ動く」と書いていた。runner は `enable` のままなので、`stop` で止めたまま再起動しても起動し、止め直すまでの間にキューで待っていた Linux の GPU の job を拾う (repo 変数を `0` にしても、待っている job は取り消されない)。そのため、再起動をまたいで GPU を空けておくときは、再起動の前に `systemctl --user disable --now` で自動起動も外し、終わったら `enable --now` → runner がオンラインか確かめる → repo 変数を `1` に戻す手順を足した。Desktop Commander の user service も書いた
 - 実行時の動作は変わらない
 
 #### YODAS2 長尺評価データの説明を追加 ([#488])
