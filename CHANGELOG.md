@@ -357,7 +357,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### 開発: Linux の GPU runner の手引きを、linger を有効にした運用に合わせる
 
-- **変更**: [`docs/development/self-hosted-runners.md`](docs/development/self-hosted-runners.md) の「注意」。Ubuntu-Desktop で `loginctl enable-linger` を有効にした (Desktop Commander を電源投入時につなぐため) ので、user service の runner も電源を入れるとログインなしで起動し、ログアウトしても動き続ける。以前は「ログインしている間だけ動く」と書いていた。runner は `enable` のままなので、止めたまま再起動しても起動すること (長い GPU 作業の途中なら止め直す) と、Desktop Commander の user service も書いた
+- **変更**: [`docs/development/self-hosted-runners.md`](docs/development/self-hosted-runners.md) の「注意」。Ubuntu-Desktop で `loginctl enable-linger` を有効にした (Desktop Commander を電源投入時につなぐため) ので、user service の runner も電源を入れるとログインなしで起動し、ログアウトしても動き続ける。以前は「ログインしている間だけ動く」と書いていた。runner は `enable` のままなので、`stop` で止めたまま再起動しても起動し、止め直すまでの間にキューで待っていた Linux の GPU の job を拾う (repo 変数を `0` にしても、待っている job は取り消されない)。そのため、再起動をまたいで GPU を空けておくときは、再起動の前に `systemctl --user disable --now` で自動起動も外し、終わったら `enable --now` → runner がオンラインか確かめる → repo 変数を `1` に戻す手順を足した。Desktop Commander の user service も書いた
 - 実行時の動作は変わらない
 
 #### YODAS2 長尺評価データの説明を追加 ([#488])

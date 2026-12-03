@@ -246,10 +246,29 @@ gh variable set LIVECAP_ENABLE_LINUX_GPU_SMOKE --body 1
 
 変数を先に戻すと、runner が起動する前の PR の job が待たされる (24 時間を超えなければ、起動後に流れる)。
 
+#### 再起動をまたいで GPU を空けておくとき
+
+runner は `enable` のまま (linger で電源投入時に起動する) なので、`stop` だけで再起動すると、再起動のあと止め直すまでの間に runner がオンラインになり、**キューで待っていた Linux の GPU の job を拾う**。repo 変数を `0` にしても効くのは新しく作られる job だけで、すでに待っている job は取り消されない。止める前の `.busy == false` も、待っている job が無いことまでは保証しない。拾った job は、止めれば CI が失敗し、止めなければ GPU を取り合う。
+
+再起動をまたぐときは、再起動の**前に**自動起動も外す:
+
+```bash
+gh variable set LIVECAP_ENABLE_LINUX_GPU_SMOKE --body 0
+gh api repos/Mega-Gorilla/livecap-cli/actions/runners --jq '.runners[] | select(.name=="ubuntu-desktop-gpu") | .busy'   # false を確かめる
+systemctl --user disable --now livecap-actions-runner     # Ubuntu-Desktop で。止めて、自動起動も外す
+
+# 終わったら
+systemctl --user enable --now livecap-actions-runner
+gh api repos/Mega-Gorilla/livecap-cli/actions/runners --jq '.runners[] | select(.name=="ubuntu-desktop-gpu") | .status'   # online を確かめる
+gh variable set LIVECAP_ENABLE_LINUX_GPU_SMOKE --body 1
+```
+
+再起動しない普段の停止は、上の `stop` / `start` のままでよい。Desktop Commander (下の注意) と linger は、そのままでよい。
+
 ### 注意
 
 - `loginctl enable-linger` を有効にしてある (2026-12-03、Desktop Commander を電源投入時につなぐため)。そのため user service の runner は、電源を入れるとログインしなくても起動し、ログアウトしても動き続ける
-- runner は `enable` のままなので、**止めたまま再起動しても起動する**。長い GPU 作業の途中で Ubuntu-Desktop を再起動したら、上の手順でもう一度止める (repo 変数を `0` にしてあれば、PR の job は送られてこない)
+- runner は `enable` のままなので、**`stop` で止めたまま再起動しても起動する**。再起動をまたいで GPU を空けておくときは、上の「再起動をまたいで GPU を空けておくとき」の手順で、再起動の前に自動起動も外す
 - Desktop Commander も user service (`desktop-commander.service`、`~/desktop-commander` に入れた版を動かす) で、電源投入時に起動する。止めたいときは `systemctl --user stop desktop-commander`
 - このリポジトリは公開されているので、fork PR の承認は「外部の貢献者すべて」(`all_external_contributors`) にしてある。外部の PR は、承認するまで self-hosted runner で動かない
 
