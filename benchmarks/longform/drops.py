@@ -20,6 +20,9 @@ EnergyGate が見る音量と、filter にかける前の ASR の文と confiden
 - 字幕の無い時間に出た文の量 (filter が防ぐはずのもの。字幕が付いていないだけの発話も入る)
 
 字幕の時刻は人が確かめたものではないので、字幕との重なりで数える値は目安。
+
+YODAS2 の日本語のデータだけで動く (字幕の時刻と区間の印を使い、文字単位で数える)。英語のデータ (DiPCo・
+Earnings-22) には使えない (CLI の ``drops --dataset`` は ``yodas2-ja`` 以外を断る)。
 """
 
 from __future__ import annotations
@@ -251,7 +254,7 @@ def _precision(reference: str, hypothesis: str) -> float:
 
 def _score_row(videos: Sequence[Yodas2Video], hyps: Mapping[str, list[HypSegment]], outcomes: Mapping[str, list[str]],
                details: Mapping[str, Sequence[SegmentDetail]]) -> dict[str, Any]:
-    pooled = score_engine(videos, hyps, MAIN_CONDITION).pooled
+    pooled = score_engine(videos, hyps, MAIN_CONDITION, lang="ja").pooled
     n = pooled.reference_length
     dropped = {GATE: [0, 0.0], FILTER: [0, 0.0]}
     for aid, outs in outcomes.items():

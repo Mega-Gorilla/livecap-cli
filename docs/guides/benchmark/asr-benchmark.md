@@ -246,6 +246,8 @@ GitHub Actions から手動実行できます:
 
 配信に近い長い音声 (1 本 5〜30 分) で測る評価 ([`benchmarks/longform/`](../../../benchmarks/longform/)、[#488](https://github.com/Mega-Gorilla/livecap-cli/issues/488))。データの作り方と限界は [YODAS2 長尺評価データ](./yodas2-longform-dataset.md) を参照。
 
+データは `--dataset` で選ぶ (既定 `yodas2-ja`)。英語 (`dipco`、`earnings22`) は [「長尺の評価 (英語)」](#長尺の評価-英語-dipco--earnings-22) を参照。書き起こしと採点の仕組みは、どのデータでも同じ。
+
 ```bash
 # 1. 音声を用意する (最終評価用 31 本、16 束)
 python scripts/prepare_yodas2_audio.py --split test
@@ -319,6 +321,37 @@ python -m benchmarks.longform score --split test
 - `parakeet_ja`・`reazonspeech` の大きな脱落 (14.58%・16.54%) は、filter を外しても大半が残る (14.01%・15.47%)。既定 (-45 dBFS) と EnergyGate なしで、表示の脱落率 (小数第 2 位) は同じ。残りは、VAD が区間に入れなかった話し声の分と、ASR が書き起こした区間の中の分で、この集計では分けられない
 - Qwen3-ASR 0.6B が 1.7B より多く捨てていたのは、多くが VAD の設定全体 (TenVAD とその preset) のため。Silero にすると捨てる量は減るが、脱落が増えて CER は悪くなる (19.76 → 20.27)。既定 (`--vad auto` = TenVAD) のままでよい
 - 字幕との重なりで数える値 (捨てた区間の分類、VAD の区間に入らない字幕) は、字幕の時刻が人の確かめたものではないので目安。判定が割れた区間も、聞いて確かめてはいない
+
+## 長尺の評価 (英語: DiPCo / Earnings-22)
+
+英語は、性質の違う 2 つのデータを**別々に**測る。データの決まりと限界は [英語の長尺評価データ](./english-longform-dataset.md) を参照。
+
+| `--dataset` | 中身 | `dev` (調整用) | `test` (最終評価用) | まとまり |
+|---|---|---|---|---|
+| `dipco` | 4 人の食事会の会話。参加者 4 人の近くのマイクの音を足した 1 本 | 5 回・2.73 時間 | 5 回・2.60 時間 | 参加者の組 |
+| `earnings22` | 5 か国の決算説明会 (Earnings-22 subset10) | 5 本・5.72 時間 | 5 本・5.41 時間 | 国 |
+
+```bash
+# 1. 音声と書き起こしを用意する (調整用だけなら --split dev)
+python scripts/prepare_dipco_audio.py --download          # DipCo.tgz (13.4 GB) を落とす。落とし済みなら --tgz <DipCo.tgz>
+python scripts/prepare_earnings22_audio.py                # mp3 10 本 (186 MB) と正解
+
+# 2. 書き起こす (CLI の --language en と同じ。VAD の preset も英語のもの)
+python -m benchmarks.longform transcribe --dataset dipco --split dev --engine whispers2t:large-v3 --device gpu
+python -m benchmarks.longform transcribe --dataset earnings22 --split dev --engine whispers2t:large-v3 --device gpu
+
+# 3. 採点して benchmark_results/longform/<dataset>/<split>/summary.{json,md} を書く
+python -m benchmarks.longform score --dataset dipco --split dev
+python -m benchmarks.longform score --dataset earnings22 --split dev
+```
+
+| 項目 | 内容 |
+|---|---|
+| 主の値 | Whisper の英語の正規化をかけた **WER** (誤りの総数 ÷ 正解の総語数)。まとまり (組・国) ごとの WER の平均も並べる。口ぐせ・数字・読みの比べ方の違いは、英語では正規化が先にそろえるので並べない |
+| 採点しない区間 | 書き起こしに無い話し声の印 (`[unintelligible]`、`<inaudible>` `<unk>` `<crosstalk>`) の場所。日本語の採点から外す区間と同じく、ASR の出力を時刻で切らずに正解の全体と突き合わせ、そこに当たった誤りを数えない |
+| 出力先 | `benchmark_results/longform/<dataset>/<split>/` (YODAS2 日本語は今までどおり `benchmark_results/longform/<split>/`)。`run.json` と `summary.json` に `dataset` を残す |
+| 書き起こしの設定 | データの言語を CLI の `--language` として渡す。言語は設定 (`settings_id`) に入るので、同じ出力先に日本語と英語の書き起こしは混ざらない |
+| `drops` | YODAS2 日本語だけ (字幕の時刻と区間の印を使う)。英語のデータを指定すると止まる |
 
 ## トラブルシューティング
 

@@ -1,0 +1,386 @@
+{
+ "split": "dev",
+ "videos": 2,
+ "speakers": 2,
+ "hours": 0.05,
+ "main_condition": "fillers-notation_excluded",
+ "results": {
+  "fake-asr": {
+   "speed": {
+    "rtf": 0.06666666666666667,
+    "elapsed_sec": 12.0,
+    "load_sec": 1.5,
+    "peak_gpu_reserved_mb": 100.0,
+    "drop_counts": {
+     "confidence_filter:reject": 2
+    },
+    "segment_sec_median": 2.0,
+    "segment_sec_max": 3.0,
+    "segment_basis": "vad",
+    "vad_coverage": {
+     "recorded": 2,
+     "mismatch": 0,
+     "absent": 0
+    },
+    "dropped_sec": {
+     "confidence_filter:reject": 1.0
+    },
+    "args": {
+     "engine": "fake",
+     "language": "ja"
+    },
+    "engine_name": "fake",
+    "engine_revision": 1,
+    "versions": {
+     "python": "3.11"
+    }
+   },
+   "scores": {
+    "fillers-notation_excluded": {
+     "condition": "fillers-notation_excluded",
+     "pooled": {
+      "rate": 0.21621621621621623,
+      "substitutions": 8,
+      "deletions": 0,
+      "insertions": 0,
+      "reference_length": 37
+     },
+     "speaker_mean_rate": 0.20535714285714285,
+     "by_speaker": {
+      "1": {
+       "rate": 0.125,
+       "substitutions": 2,
+       "deletions": 0,
+       "insertions": 0,
+       "reference_length": 16
+      },
+      "2": {
+       "rate": 0.2857142857142857,
+       "substitutions": 6,
+       "deletions": 0,
+       "insertions": 0,
+       "reference_length": 21
+      }
+     },
+     "by_video": {
+      "A": {
+       "rate": 0.125,
+       "substitutions": 2,
+       "deletions": 0,
+       "insertions": 0,
+       "reference_length": 16
+      },
+      "B": {
+       "rate": 0.2857142857142857,
+       "substitutions": 6,
+       "deletions": 0,
+       "insertions": 0,
+       "reference_length": 21
+      }
+     }
+    },
+    "plain": {
+     "condition": "plain",
+     "pooled": {
+      "rate": 0.35555555555555557,
+      "substitutions": 12,
+      "deletions": 4,
+      "insertions": 0,
+      "reference_length": 45
+     },
+     "speaker_mean_rate": 0.35119047619047616,
+     "by_speaker": {
+      "1": {
+       "rate": 0.4166666666666667,
+       "substitutions": 6,
+       "deletions": 4,
+       "insertions": 0,
+       "reference_length": 24
+      },
+      "2": {
+       "rate": 0.2857142857142857,
+       "substitutions": 6,
+       "deletions": 0,
+       "insertions": 0,
+       "reference_length": 21
+      }
+     },
+     "by_video": {
+      "A": {
+       "rate": 0.4166666666666667,
+       "substitutions": 6,
+       "deletions": 4,
+       "insertions": 0,
+       "reference_length": 24
+      },
+      "B": {
+       "rate": 0.2857142857142857,
+       "substitutions": 6,
+       "deletions": 0,
+       "insertions": 0,
+       "reference_length": 21
+      }
+     }
+    },
+    "fillers": {
+     "condition": "fillers",
+     "pooled": {
+      "rate": 0.35555555555555557,
+      "substitutions": 12,
+      "deletions": 4,
+      "insertions": 0,
+      "reference_length": 45
+     },
+     "speaker_mean_rate": 0.35119047619047616,
+     "by_speaker": {
+      "1": {
+       "rate": 0.4166666666666667,
+       "substitutions": 6,
+       "deletions": 4,
+       "insertions": 0,
+       "reference_length": 24
+      },
+      "2": {
+       "rate": 0.2857142857142857,
+       "substitutions": 6,
+       "deletions": 0,
+       "insertions": 0,
+       "reference_length": 21
+      }
+     },
+     "by_video": {
+      "A": {
+       "rate": 0.4166666666666667,
+       "substitutions": 6,
+       "deletions": 4,
+       "insertions": 0,
+       "reference_length": 24
+      },
+      "B": {
+       "rate": 0.2857142857142857,
+       "substitutions": 6,
+       "deletions": 0,
+       "insertions": 0,
+       "reference_length": 21
+      }
+     }
+    },
+    "digits": {
+     "condition": "digits",
+     "pooled": {
+      "rate": 0.3333333333333333,
+      "substitutions": 11,
+      "deletions": 4,
+      "insertions": 0,
+      "reference_length": 45
+     },
+     "speaker_mean_rate": 0.3273809523809524,
+     "by_speaker": {
+      "1": {
+       "rate": 0.4166666666666667,
+       "substitutions": 6,
+       "deletions": 4,
+       "insertions": 0,
+       "reference_length": 24
+      },
+      "2": {
+       "rate": 0.23809523809523808,
+       "substitutions": 5,
+       "deletions": 0,
+       "insertions": 0,
+       "reference_length": 21
+      }
+     },
+     "by_video": {
+      "A": {
+       "rate": 0.4166666666666667,
+       "substitutions": 6,
+       "deletions": 4,
+       "insertions": 0,
+       "reference_length": 24
+      },
+      "B": {
+       "rate": 0.23809523809523808,
+       "substitutions": 5,
+       "deletions": 0,
+       "insertions": 0,
+       "reference_length": 21
+      }
+     }
+    },
+    "kana": {
+     "condition": "kana",
+     "pooled": {
+      "rate": 0.2,
+      "substitutions": 6,
+      "deletions": 4,
+      "insertions": 0,
+      "reference_length": 50
+     },
+     "speaker_mean_rate": 0.17857142857142858,
+     "by_speaker": {
+      "1": {
+       "rate": 0.35714285714285715,
+       "substitutions": 6,
+       "deletions": 4,
+       "insertions": 0,
+       "reference_length": 28
+      },
+      "2": {
+       "rate": 0.0,
+       "substitutions": 0,
+       "deletions": 0,
+       "insertions": 0,
+       "reference_length": 22
+      }
+     },
+     "by_video": {
+      "A": {
+       "rate": 0.35714285714285715,
+       "substitutions": 6,
+       "deletions": 4,
+       "insertions": 0,
+       "reference_length": 28
+      },
+      "B": {
+       "rate": 0.0,
+       "substitutions": 0,
+       "deletions": 0,
+       "insertions": 0,
+       "reference_length": 22
+      }
+     }
+    },
+    "plain-notation_excluded": {
+     "condition": "plain-notation_excluded",
+     "pooled": {
+      "rate": 0.275,
+      "substitutions": 8,
+      "deletions": 3,
+      "insertions": 0,
+      "reference_length": 40
+     },
+     "speaker_mean_rate": 0.2744360902255639,
+     "by_speaker": {
+      "1": {
+       "rate": 0.2631578947368421,
+       "substitutions": 2,
+       "deletions": 3,
+       "insertions": 0,
+       "reference_length": 19
+      },
+      "2": {
+       "rate": 0.2857142857142857,
+       "substitutions": 6,
+       "deletions": 0,
+       "insertions": 0,
+       "reference_length": 21
+      }
+     },
+     "by_video": {
+      "A": {
+       "rate": 0.2631578947368421,
+       "substitutions": 2,
+       "deletions": 3,
+       "insertions": 0,
+       "reference_length": 19
+      },
+      "B": {
+       "rate": 0.2857142857142857,
+       "substitutions": 6,
+       "deletions": 0,
+       "insertions": 0,
+       "reference_length": 21
+      }
+     }
+    },
+    "digits-notation_excluded": {
+     "condition": "digits-notation_excluded",
+     "pooled": {
+      "rate": 0.25,
+      "substitutions": 7,
+      "deletions": 3,
+      "insertions": 0,
+      "reference_length": 40
+     },
+     "speaker_mean_rate": 0.2506265664160401,
+     "by_speaker": {
+      "1": {
+       "rate": 0.2631578947368421,
+       "substitutions": 2,
+       "deletions": 3,
+       "insertions": 0,
+       "reference_length": 19
+      },
+      "2": {
+       "rate": 0.23809523809523808,
+       "substitutions": 5,
+       "deletions": 0,
+       "insertions": 0,
+       "reference_length": 21
+      }
+     },
+     "by_video": {
+      "A": {
+       "rate": 0.2631578947368421,
+       "substitutions": 2,
+       "deletions": 3,
+       "insertions": 0,
+       "reference_length": 19
+      },
+      "B": {
+       "rate": 0.23809523809523808,
+       "substitutions": 5,
+       "deletions": 0,
+       "insertions": 0,
+       "reference_length": 21
+      }
+     }
+    },
+    "kana-notation_excluded": {
+     "condition": "kana-notation_excluded",
+     "pooled": {
+      "rate": 0.1111111111111111,
+      "substitutions": 2,
+      "deletions": 3,
+      "insertions": 0,
+      "reference_length": 45
+     },
+     "speaker_mean_rate": 0.10869565217391304,
+     "by_speaker": {
+      "1": {
+       "rate": 0.21739130434782608,
+       "substitutions": 2,
+       "deletions": 3,
+       "insertions": 0,
+       "reference_length": 23
+      },
+      "2": {
+       "rate": 0.0,
+       "substitutions": 0,
+       "deletions": 0,
+       "insertions": 0,
+       "reference_length": 22
+      }
+     },
+     "by_video": {
+      "A": {
+       "rate": 0.21739130434782608,
+       "substitutions": 2,
+       "deletions": 3,
+       "insertions": 0,
+       "reference_length": 23
+      },
+      "B": {
+       "rate": 0.0,
+       "substitutions": 0,
+       "deletions": 0,
+       "insertions": 0,
+       "reference_length": 22
+      }
+     }
+    }
+   }
+  }
+ }
+}

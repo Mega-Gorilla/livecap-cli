@@ -33,10 +33,12 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Sequence
 
-from benchmarks.common.yodas2 import Yodas2Video
+from .recording import LongformRecording
 
 if TYPE_CHECKING:
     from livecap_cli.engines.base_engine import EngineConfidence, TranscriptionPart
+
+    from .datasets import LongformDataset
 
 __all__ = [
     "EngineSpec",
@@ -454,17 +456,21 @@ def _check_resumable(dest: Path, settings: dict[str, Any]) -> None:
 
 def transcribe_videos(
     spec: EngineSpec,
-    videos: Sequence[Yodas2Video],
+    videos: Sequence[LongformRecording],
     *,
+    dataset: LongformDataset,
     audio_dir: Path,
     out_dir: Path,
     device: str = "auto",
     force: bool = False,
 ) -> Path:
-    """動画を書き起こし、``<out_dir>/<label>/`` に保存する。保存先を返す。
+    """音声を書き起こし、``<out_dir>/<label>/`` に保存する。保存先を返す。
+
+    ``dataset`` の言語を CLI の ``--language`` として渡す (VAD の preset も、その言語のものになる)。``run.json`` には
+    データの名前も残す (結果に効く設定ではないので、再開の判断と ``settings_id`` には入れない。言語は設定に入る)。
 
     Raises:
-        FileNotFoundError: 音声が無い (``scripts/prepare_yodas2_audio.py`` で取る)
+        FileNotFoundError: 音声が無い (``dataset.prepare_command`` で取る)
         RuntimeError: 書き起こし済みの結果と設定が違う (``force`` でやり直すか、別の ``out_dir`` にする)。
             または、書き起こしに失敗した動画が残った (記録は保存してあり、同じ呼び出しでやり直せる)
     """
@@ -479,10 +485,10 @@ def transcribe_videos(
     if missing:
         raise FileNotFoundError(
             f"{len(missing)} audio files are missing in {audio_dir} (first: {missing[0]}). "
-            "Run: python scripts/prepare_yodas2_audio.py"
+            f"Run: {dataset.prepare_command}"
         )
     configure_pytorch_runtime()
-    args = build_transcribe_args(spec, device=device)
+    args = build_transcribe_args(spec, device=device, language=dataset.language)
     # CLI の _transcribe_file と同じ部品・同じ順序 (segmenter → preprocessor → engine → transcriber)
     segmenter = cli._build_file_segmenter(args)
     if spec.max_speech_ms is not None:
@@ -538,6 +544,7 @@ def transcribe_videos(
             json.dumps(
                 {
                     "label": spec.label,
+                    "dataset": dataset.name,
                     "engine_name": engine.get_engine_name(),
                     **settings,
                     "settings_id": settings_id,
@@ -667,7 +674,7 @@ def transcribe_videos(
     return dest
 
 
-def load_hypotheses(run_dir: Path, videos: Sequence[Yodas2Video]) -> dict[str, list[tuple[float, float, str]]]:
+def load_hypotheses(run_dir: Path, videos: Sequence[LongformRecording]) -> dict[str, list[tuple[float, float, str]]]:
     """``transcribe_videos`` の出力を読む。
 
     どの記録も、run.json と同じ設定 (``settings_id``) で、run.json がその動画について正とする音声
@@ -733,7 +740,7 @@ class SegmentDetail:
     part_separator: str = ""
 
 
-def load_segment_details(run_dir: Path, videos: Sequence[Yodas2Video]) -> dict[str, list[SegmentDetail]]:
+def load_segment_details(run_dir: Path, videos: Sequence[LongformRecording]) -> dict[str, list[SegmentDetail]]:
     """区間ごとの記録を読む。EnergyGate や filter の閾値を変えた結果を計算するため (#488 段階 2)。
 
     :func:`load_hypotheses` と同じ確かめ (設定・音声・失敗) をしたうえで、**全部の動画に区間ごとの記録があること**を

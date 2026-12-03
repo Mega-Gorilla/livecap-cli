@@ -1,7 +1,7 @@
 # YODAS2 長尺評価データ: 何を元に、何を変えたか
 
 > **状態: 日本語のデータを追加済み (2026-11-18)。** 最終評価用 31 本 (5.7 時間)、調整用 46 本 (9.9 時間)。
-> 英語には YODAS2 を使わないことにしました (3 章)。経緯と議論は [#488](https://github.com/Mega-Gorilla/livecap-cli/issues/488) にあります。
+> 英語には YODAS2 を使わないことにしました (3 章。英語は [DiPCo と Earnings-22](./english-longform-dataset.md) を使います)。経緯と議論は [#488](https://github.com/Mega-Gorilla/livecap-cli/issues/488) にあります。
 > データは [`benchmarks/data/yodas2/`](../../../benchmarks/data/yodas2/) にあります。使い方は [8 章](#8-データの場所と使い方)です。
 
 ## 1. まとめ

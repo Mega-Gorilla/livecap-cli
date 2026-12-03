@@ -16,6 +16,7 @@ sf = pytest.importorskip("soundfile")
 pytest.importorskip("jiwer")
 
 from benchmarks.common.yodas2 import Yodas2Video  # noqa: E402
+from benchmarks.longform.datasets import DATASETS  # noqa: E402
 from benchmarks.longform.report import summarize  # noqa: E402
 from benchmarks.longform.runner import (  # noqa: E402
     EngineSpec,
@@ -27,6 +28,8 @@ from livecap_cli import cli  # noqa: E402
 from livecap_cli.engines.base_engine import TranscriptionResult  # noqa: E402
 
 RATE = 16000
+
+YODAS2 = DATASETS["yodas2-ja"]
 
 
 class FakeEngine:
@@ -149,7 +152,7 @@ def test_video_with_a_failed_segment_is_retried(tmp_path: Path, fake_cli, monkey
 
     monkeypatch.setattr(fake_cli, "transcribe", fails_once)
     with pytest.raises(RuntimeError, match="1 of 2 videos were not transcribed"):
-        transcribe_videos(EngineSpec("qwen3asr"), videos, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+        transcribe_videos(EngineSpec("qwen3asr"), videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
     dest = out_dir / "qwen3asr"
     record = json.loads((dest / "AAAAAAAAAAA.json").read_text(encoding="utf-8"))
     assert record["success"] is False and record["error"] == "1 of 3 segments failed in the ASR"
@@ -157,7 +160,7 @@ def test_video_with_a_failed_segment_is_retried(tmp_path: Path, fake_cli, monkey
 
     monkeypatch.setattr(fake_cli, "transcribe", original)
     fake_cli.calls = 0
-    transcribe_videos(EngineSpec("qwen3asr"), videos, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+    transcribe_videos(EngineSpec("qwen3asr"), videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
     assert fake_cli.calls == 2  # やり直したのは 1 本目だけ (音声の区間が 2 つ)
     assert json.loads((dest / "AAAAAAAAAAA.json").read_text(encoding="utf-8"))["success"] is True
 
@@ -174,7 +177,7 @@ def test_transcribes_through_the_cli_postprocess_and_resumes(tmp_path: Path, fak
         _write_audio(audio_dir / f"{aid}.wav", 3.0)
     videos = [_video("AAAAAAAAAAA"), _video("BBBBBBBBBBB")]
 
-    dest = transcribe_videos(EngineSpec("qwen3asr_large"), videos, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+    dest = transcribe_videos(EngineSpec("qwen3asr_large"), videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
 
     assert dest == out_dir / "qwen3asr_large"
     record = json.loads((dest / "AAAAAAAAAAA.json").read_text(encoding="utf-8"))
@@ -190,7 +193,7 @@ def test_transcribes_through_the_cli_postprocess_and_resumes(tmp_path: Path, fak
 
     # 2 回目は書き起こし済みなので、engine を読み込まない
     fake_cli.calls = 0
-    transcribe_videos(EngineSpec("qwen3asr_large"), videos, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+    transcribe_videos(EngineSpec("qwen3asr_large"), videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
     assert fake_cli.calls == 0
     assert load_hypotheses(dest, videos)["BBBBBBBBBBB"] == [(0.0, 1.4, "区間2")]
 
@@ -215,7 +218,7 @@ def test_records_the_energy_and_the_raw_asr_output_of_each_vad_segment(tmp_path:
     audio_dir.mkdir()
     _write_audio(audio_dir / "AAAAAAAAAAA.wav", 3.0)
     videos = [_video("AAAAAAAAAAA")]
-    dest = transcribe_videos(EngineSpec("qwen3asr_large"), videos, audio_dir=audio_dir, out_dir=tmp_path / "out", device="cpu")
+    dest = transcribe_videos(EngineSpec("qwen3asr_large"), videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=tmp_path / "out", device="cpu")
 
     record = json.loads((dest / "AAAAAAAAAAA.json").read_text(encoding="utf-8"))
     # CLI と同じ後段: 2 つ目は filter で、3 つ目 (無音) は EnergyGate で落ちる
@@ -251,7 +254,7 @@ def test_non_finite_confidence_is_strict_json_and_reads_back_to_the_same_decisio
 
     monkeypatch.setattr(fake_cli, "transcribe", transcribe)
     audio_dir, out_dir, videos = _two_videos(tmp_path)
-    dest = transcribe_videos(EngineSpec("qwen3asr"), videos, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+    dest = transcribe_videos(EngineSpec("qwen3asr"), videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
 
     def strict(constant):
         raise AssertionError(f"not strict JSON: {constant}")
@@ -298,7 +301,7 @@ def test_parts_are_recorded_and_the_filter_judges_each_part(tmp_path: Path, fake
     audio_dir.mkdir()
     _write_audio(audio_dir / "AAAAAAAAAAA.wav", 3.0)
     videos = [_video("AAAAAAAAAAA")]
-    dest = transcribe_videos(EngineSpec("qwen3asr_large"), videos, audio_dir=audio_dir, out_dir=tmp_path / "out", device="cpu")
+    dest = transcribe_videos(EngineSpec("qwen3asr_large"), videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=tmp_path / "out", device="cpu")
 
     record = json.loads((dest / "AAAAAAAAAAA.json").read_text(encoding="utf-8"))
     # filter は 1 つ目の部分だけを捨てる (区間全体の値 0.714 なら区間ごと捨てていた)
@@ -348,17 +351,17 @@ def test_records_of_another_engine_revision_are_not_resumed(tmp_path: Path, fake
 
     audio_dir, out_dir, videos = _two_videos(tmp_path)
     spec = EngineSpec("qwen3asr_large")
-    dest = transcribe_videos(spec, videos, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+    dest = transcribe_videos(spec, videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
     assert json.loads((dest / "run.json").read_text(encoding="utf-8"))["engine_revision"] == 1
     old_id = json.loads((dest / "AAAAAAAAAAA.json").read_text(encoding="utf-8"))["settings_id"]
 
     monkeypatch.setattr(runner, "engine_revision", lambda engine_id: 2)
     fake_cli.calls = 0
     with pytest.raises(RuntimeError, match="engine_revision"):
-        transcribe_videos(spec, videos, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+        transcribe_videos(spec, videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
     assert fake_cli.calls == 0
 
-    transcribe_videos(spec, videos, audio_dir=audio_dir, out_dir=out_dir, device="cpu", force=True)
+    transcribe_videos(spec, videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu", force=True)
     assert fake_cli.calls == 2
     run = json.loads((dest / "run.json").read_text(encoding="utf-8"))
     assert run["engine_revision"] == 2
@@ -370,12 +373,12 @@ def test_run_json_written_before_revisions_were_recorded_is_revision_1(tmp_path:
     """世代を記録する前の run.json (engine_revision が無い) は世代 1 とみなし、そのまま再開する。"""
     audio_dir, out_dir, videos = _two_videos(tmp_path)
     spec = EngineSpec("qwen3asr_large")
-    dest = transcribe_videos(spec, videos, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+    dest = transcribe_videos(spec, videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
     run = json.loads((dest / "run.json").read_text(encoding="utf-8"))
     del run["engine_revision"]
     (dest / "run.json").write_text(json.dumps(run, ensure_ascii=False), encoding="utf-8")
     fake_cli.calls = 0
-    transcribe_videos(spec, videos, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+    transcribe_videos(spec, videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
     assert fake_cli.calls == 0
 
 
@@ -388,7 +391,7 @@ def test_records_without_segment_details_are_redone_and_not_used_for_the_calcula
 
     audio_dir, out_dir, videos = _two_videos(tmp_path)
     spec = EngineSpec("qwen3asr")
-    dest = transcribe_videos(spec, videos, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+    dest = transcribe_videos(spec, videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
     path = dest / "AAAAAAAAAAA.json"
     old = json.loads(path.read_text(encoding="utf-8"))
     del old["segment_details"]  # 記録を足す前の形
@@ -399,7 +402,7 @@ def test_records_without_segment_details_are_redone_and_not_used_for_the_calcula
         load_segment_details(dest, videos)
 
     fake_cli.calls = 0
-    transcribe_videos(spec, videos, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+    transcribe_videos(spec, videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
     assert fake_cli.calls == 1  # A だけをやり直した (音のある区間が 1 つ、無音は EnergyGate で落ちる)
     assert [d.outcome for d in load_segment_details(dest, videos)["AAAAAAAAAAA"]] == ["asr", "energy_gate:low_rms"]
 
@@ -410,7 +413,7 @@ def test_video_whose_vad_spans_do_not_match_the_results_fails(tmp_path: Path, fa
     monkeypatch.setattr(cli, "_build_file_segmenter", lambda args: (lambda audio, sr: [(0.0, 1.4), (5.0, 6.0)]))
     audio_dir, out_dir, videos = _two_videos(tmp_path)
     with pytest.raises(RuntimeError, match="2 of 2 videos were not transcribed"):
-        transcribe_videos(EngineSpec("qwen3asr"), videos, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+        transcribe_videos(EngineSpec("qwen3asr"), videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
     record = json.loads((out_dir / "qwen3asr" / "AAAAAAAAAAA.json").read_text(encoding="utf-8"))
     assert record["success"] is False and "do not match" in record["error"]
     assert record["vad_segments_mismatch"] == {"spans": 2, "outcomes": 1} and "segment_details" not in record
@@ -422,13 +425,13 @@ def test_confidence_filter_mode_from_the_environment_is_recorded(tmp_path: Path,
     spec = EngineSpec.parse("qwen3asr", engine_min_rms=float("-inf"))
     monkeypatch.setenv("LIVECAP_CONFIDENCE_FILTER", "off")
     assert build_transcribe_args(spec).confidence_filter == "off"
-    dest = transcribe_videos(spec, videos[:1], audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+    dest = transcribe_videos(spec, videos[:1], dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
     assert json.loads((dest / "run.json").read_text(encoding="utf-8"))["args"]["confidence_filter"] == "off"
 
     monkeypatch.delenv("LIVECAP_CONFIDENCE_FILTER")
     fake_cli.calls = 0
     with pytest.raises(RuntimeError, match="different or unknown settings"):
-        transcribe_videos(spec, videos, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+        transcribe_videos(spec, videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
     assert fake_cli.calls == 0  # engine を読む前に止まる (off の記録に on の結果を足さない)
 
 
@@ -436,7 +439,7 @@ def test_gate_off_sends_every_segment_to_the_asr_and_is_saved_apart(tmp_path: Pa
     """EnergyGate を外すと、無音の区間も ASR に渡す。結果は既定と別の出力先に置く (#488 段階 2)。"""
     audio_dir, out_dir, videos = _two_videos(tmp_path)
     spec = EngineSpec.parse("qwen3asr", engine_min_rms=float("-inf"))
-    dest = transcribe_videos(spec, videos, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+    dest = transcribe_videos(spec, videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
 
     assert dest == out_dir / "qwen3asr-gateoff"
     record = json.loads((dest / "AAAAAAAAAAA.json").read_text(encoding="utf-8"))
@@ -448,9 +451,9 @@ def test_gate_off_sends_every_segment_to_the_asr_and_is_saved_apart(tmp_path: Pa
     assert json.loads(run_text)["args"]["engine_min_rms"] == "-inf" and "Infinity" not in run_text
 
     fake_cli.calls = 0
-    transcribe_videos(spec, videos, audio_dir=audio_dir, out_dir=out_dir, device="cpu")  # 同じ設定なら続きから
+    transcribe_videos(spec, videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")  # 同じ設定なら続きから
     assert fake_cli.calls == 0
-    transcribe_videos(EngineSpec("qwen3asr"), videos, audio_dir=audio_dir, out_dir=out_dir, device="cpu")  # 既定は別の出力先
+    transcribe_videos(EngineSpec("qwen3asr"), videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")  # 既定は別の出力先
     assert json.loads((out_dir / "qwen3asr" / "run.json").read_text(encoding="utf-8"))["args"]["engine_min_rms"] == -45.0
 
 
@@ -466,16 +469,16 @@ def test_resume_with_different_settings_stops_before_loading(tmp_path: Path, fak
     """CPU で途中まで書き起こした結果に、GPU の結果を混ぜない (#502 F1)。"""
     audio_dir, out_dir, videos = _two_videos(tmp_path)
     spec = EngineSpec("qwen3asr_large")
-    transcribe_videos(spec, videos[:1], audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+    transcribe_videos(spec, videos[:1], dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
     fake_cli.calls = 0
     for todo in (videos, videos[:1]):  # 残りがあるときも、全部済んでいるときも止まる
         with pytest.raises(RuntimeError, match="different or unknown settings"):
-            transcribe_videos(spec, todo, audio_dir=audio_dir, out_dir=out_dir, device="gpu")
+            transcribe_videos(spec, todo, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="gpu")
     assert fake_cli.calls == 0
     # 同じ設定なら残りだけを書き起こす。--force なら設定が違っても全部やり直す
-    transcribe_videos(spec, videos, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+    transcribe_videos(spec, videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
     assert fake_cli.calls == 1
-    transcribe_videos(spec, videos, audio_dir=audio_dir, out_dir=out_dir, device="gpu", force=True)
+    transcribe_videos(spec, videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="gpu", force=True)
     run = json.loads((out_dir / spec.label / "run.json").read_text(encoding="utf-8"))
     assert run["args"]["device"] == "gpu"
 
@@ -484,12 +487,12 @@ def test_failed_and_broken_records_are_retried(tmp_path: Path, fake_cli) -> None
     """失敗した記録・読めない記録は、再開のときにやり直す (#502 F3)。"""
     audio_dir, out_dir, videos = _two_videos(tmp_path)
     spec = EngineSpec("qwen3asr_large")
-    dest = transcribe_videos(spec, videos, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+    dest = transcribe_videos(spec, videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
     failed = json.loads((dest / "AAAAAAAAAAA.json").read_text(encoding="utf-8")) | {"success": False, "error": "boom"}
     (dest / "AAAAAAAAAAA.json").write_text(json.dumps(failed), encoding="utf-8")
     (dest / "BBBBBBBBBBB.json").write_text("{", encoding="utf-8")
     fake_cli.calls = 0
-    transcribe_videos(spec, videos, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+    transcribe_videos(spec, videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
     assert fake_cli.calls == 2
     assert all(json.loads((dest / f"{v.audio_id}.json").read_text(encoding="utf-8"))["success"] for v in videos)
 
@@ -513,17 +516,17 @@ def test_interrupted_force_run_does_not_reuse_or_score_the_old_settings(tmp_path
     """設定を変えた --force を途中で止めても、前の設定の記録を新しい設定の結果として使わない (#502 F1)。"""
     audio_dir, out_dir, videos = _two_videos(tmp_path)
     spec = EngineSpec("qwen3asr_large")
-    dest = transcribe_videos(spec, videos, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+    dest = transcribe_videos(spec, videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
     restore = _stop_at_the_second_video(fake_cli, monkeypatch)
     with pytest.raises(KeyboardInterrupt):
-        transcribe_videos(spec, videos, audio_dir=audio_dir, out_dir=out_dir, device="gpu", force=True)
+        transcribe_videos(spec, videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="gpu", force=True)
     # B は CPU の記録のまま。run.json は GPU なので、混ざったまま採点しない
     with pytest.raises(RuntimeError, match="settings other than run.json"):
         load_hypotheses(dest, videos)
     # 同じ GPU の設定で続けると、CPU の記録だけをやり直す
     restore()
     fake_cli.calls = 0
-    transcribe_videos(spec, videos, audio_dir=audio_dir, out_dir=out_dir, device="gpu")
+    transcribe_videos(spec, videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="gpu")
     assert fake_cli.calls == 1
     assert set(load_hypotheses(dest, videos)) == {v.audio_id for v in videos}
 
@@ -532,19 +535,19 @@ def test_interrupted_run_with_replaced_audio_is_not_scored(tmp_path: Path, fake_
     """同じ設定で音声を差し替えた --force を途中で止めても、新旧の音声の記録を混ぜて採点しない (#502 F1 の 2 回目)。"""
     audio_dir, out_dir, videos = _two_videos(tmp_path)
     spec = EngineSpec("qwen3asr_large")
-    dest = transcribe_videos(spec, videos, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+    dest = transcribe_videos(spec, videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
     for v in videos:  # 2 本とも中身の違う音声にする (同じ ID、同じ設定)
         _write_audio(audio_dir / f"{v.audio_id}.wav", 2.0)
     restore = _stop_at_the_second_video(fake_cli, monkeypatch)
     with pytest.raises(KeyboardInterrupt):
-        transcribe_videos(spec, videos, audio_dir=audio_dir, out_dir=out_dir, device="cpu", force=True)
+        transcribe_videos(spec, videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu", force=True)
     # A は新しい音声、B は古い音声の記録。設定は同じでも採点しない
     with pytest.raises(RuntimeError, match="audio other than run.json"):
         load_hypotheses(dest, videos)
     # 同じコマンドで続けると B だけやり直し、採点できる
     restore()
     fake_cli.calls = 0
-    transcribe_videos(spec, videos, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+    transcribe_videos(spec, videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
     assert fake_cli.calls == 1
     assert set(load_hypotheses(dest, videos)) == {v.audio_id for v in videos}
 
@@ -553,9 +556,9 @@ def test_scoring_keeps_records_of_videos_outside_the_last_run(tmp_path: Path, fa
     """一部の動画だけを書き起こした実行のあとも、前の実行の記録 (同じ設定・同じ音声) は採点できる。"""
     audio_dir, out_dir, videos = _two_videos(tmp_path)
     spec = EngineSpec("qwen3asr_large")
-    dest = transcribe_videos(spec, videos, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+    dest = transcribe_videos(spec, videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
     _write_audio(audio_dir / "AAAAAAAAAAA.wav", 2.0)
-    transcribe_videos(spec, videos[:1], audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+    transcribe_videos(spec, videos[:1], dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
     assert set(load_hypotheses(dest, videos)) == {v.audio_id for v in videos}
 
 
@@ -563,10 +566,10 @@ def test_replaced_audio_is_transcribed_again(tmp_path: Path, fake_cli) -> None:
     """同じ ID でも音声の中身が違えば、前の記録を使わない (#502 F1)。"""
     audio_dir, out_dir, videos = _two_videos(tmp_path)
     spec = EngineSpec("qwen3asr_large")
-    transcribe_videos(spec, videos, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+    transcribe_videos(spec, videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
     _write_audio(audio_dir / "AAAAAAAAAAA.wav", 2.0)
     fake_cli.calls = 0
-    transcribe_videos(spec, videos, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+    transcribe_videos(spec, videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
     assert fake_cli.calls == 1
 
 
@@ -591,14 +594,14 @@ def test_incomplete_records_are_retried_and_not_scored(tmp_path: Path, fake_cli,
     """JSON として読めても、採点に要る項目・型がそろわない記録はやり直し、採点しない (#502 F3)。"""
     audio_dir, out_dir, videos = _two_videos(tmp_path)
     spec = EngineSpec("qwen3asr_large")
-    dest = transcribe_videos(spec, videos, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+    dest = transcribe_videos(spec, videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
     path = dest / "AAAAAAAAAAA.json"
     record = broken if broken == {"success": True} else json.loads(path.read_text(encoding="utf-8")) | broken
     path.write_text(json.dumps(record), encoding="utf-8")
     with pytest.raises(ValueError, match=problem):
         load_hypotheses(dest, videos)
     fake_cli.calls = 0
-    transcribe_videos(spec, videos, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+    transcribe_videos(spec, videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
     assert fake_cli.calls == 1
     load_hypotheses(dest, videos)
 
@@ -612,15 +615,36 @@ def test_failures_left_after_the_run_are_reported(tmp_path: Path, fake_cli, monk
 
     monkeypatch.setattr(fake_cli, "transcribe", broken)
     with pytest.raises(RuntimeError, match="2 of 2 videos were not transcribed"):
-        transcribe_videos(EngineSpec("qwen3asr"), videos, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+        transcribe_videos(EngineSpec("qwen3asr"), videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
     record = json.loads((out_dir / "qwen3asr" / "AAAAAAAAAAA.json").read_text(encoding="utf-8"))
     assert record["success"] is False and "model crashed" in record["error"]
 
 
 def test_missing_audio_is_reported_before_loading(tmp_path: Path, fake_cli) -> None:
     with pytest.raises(FileNotFoundError, match="prepare_yodas2_audio"):
-        transcribe_videos(EngineSpec("qwen3asr"), [_video("CCCCCCCCCCC")], audio_dir=tmp_path, out_dir=tmp_path / "o")
+        transcribe_videos(EngineSpec("qwen3asr"), [_video("CCCCCCCCCCC")], dataset=YODAS2, audio_dir=tmp_path, out_dir=tmp_path / "o")
     assert fake_cli.calls == 0
+
+
+def test_english_data_is_transcribed_in_english_and_recorded(tmp_path: Path, fake_cli, monkeypatch) -> None:
+    """英語のデータは CLI の --language en で書き起こす (VAD の preset も英語のもの)。run.json にデータの名前を残す。"""
+    seen: list[str] = []
+    for name in ("_build_file_segmenter", "_load_engine"):
+        original = getattr(cli, name)
+        monkeypatch.setattr(cli, name, lambda args, original=original: (seen.append(args.language), original(args))[1])
+    audio_dir, out_dir, videos = _two_videos(tmp_path)
+    dipco = DATASETS["dipco"]
+
+    dest = transcribe_videos(EngineSpec("qwen3asr"), videos, dataset=dipco, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+
+    assert seen == ["en", "en"]
+    run = json.loads((dest / "run.json").read_text(encoding="utf-8"))
+    assert (run["dataset"], run["args"]["language"]) == ("dipco", "en")
+    # 日本語で書き起こした結果とは設定が違うので、同じ出力先に混ぜない
+    with pytest.raises(RuntimeError, match="different or unknown settings"):
+        transcribe_videos(EngineSpec("qwen3asr"), videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+    with pytest.raises(FileNotFoundError, match="prepare_dipco_audio"):
+        transcribe_videos(EngineSpec("qwen3asr"), [_video("CCCCCCCCCCC")], dataset=dipco, audio_dir=tmp_path, out_dir=tmp_path / "o")
 
 
 def test_failed_transcription_is_not_scored_as_empty(tmp_path: Path) -> None:
@@ -648,8 +672,8 @@ def test_summary_files(tmp_path: Path, fake_cli) -> None:
         "EEEEEEEEEEE", "test", "7", 3.0, "other", (), -20.0, "ja000", "00000001",
         (Yodas2Segment(0.0, 1.4, "区間1"),),
     )
-    transcribe_videos(EngineSpec("qwen3asr"), [video], audio_dir=audio_dir, out_dir=out_dir, device="cpu")
-    summary = summarize(out_dir, ["qwen3asr"], [video], split="test")
+    transcribe_videos(EngineSpec("qwen3asr"), [video], dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+    summary = summarize(out_dir, ["qwen3asr"], [video], split="test", dataset=YODAS2)
     assert summary["results"]["qwen3asr"]["scores"]["fillers-notation_excluded"]["pooled"]["rate"] == 0.0
     md = (out_dir / "summary.md").read_text(encoding="utf-8")
     assert "`qwen3asr`" in md and "| 7 |" in md
@@ -717,7 +741,7 @@ def test_vad_stats_are_not_shown_for_part_of_the_videos(tmp_path: Path) -> None:
     for aid, record in zip(("OLDOLDOLDOL", "NEWNEWNEWNE"), (old, new)):
         (run_dir / f"{aid}.json").write_text(json.dumps(record), encoding="utf-8")
 
-    speed = summarize(tmp_path, ["qwen3asr"], videos, split="test")["results"]["qwen3asr"]["speed"]
+    speed = summarize(tmp_path, ["qwen3asr"], videos, split="test", dataset=YODAS2)["results"]["qwen3asr"]["speed"]
     assert speed["vad_coverage"] == {"recorded": 1, "mismatch": 0, "absent": 1}
     assert speed["segment_basis"] == "output" and speed["dropped_sec"] is None
     md = (tmp_path / "summary.md").read_text(encoding="utf-8")
@@ -725,6 +749,6 @@ def test_vad_stats_are_not_shown_for_part_of_the_videos(tmp_path: Path) -> None:
 
     # VAD が 1 区間も切らなかった動画も「記録あり」。全部そろえば VAD の値を出す
     (run_dir / "OLDOLDOLDOL.json").write_text(json.dumps(base | {"drop_counts": {}, "vad_segments": []}), encoding="utf-8")
-    speed = summarize(tmp_path, ["qwen3asr"], videos, split="test")["results"]["qwen3asr"]["speed"]
+    speed = summarize(tmp_path, ["qwen3asr"], videos, split="test", dataset=YODAS2)["results"]["qwen3asr"]["speed"]
     assert speed["segment_basis"] == "vad" and speed["dropped_sec"] == {}
     assert "| `qwen3asr` | なし | なし |" in (tmp_path / "summary.md").read_text(encoding="utf-8")
