@@ -248,7 +248,9 @@ gh variable set LIVECAP_ENABLE_LINUX_GPU_SMOKE --body 1
 
 ### 注意
 
-- user service は、ログインしている間だけ動く (`loginctl enable-linger` を有効にしていない)。再起動後はログインすると起動する
+- `loginctl enable-linger` を有効にしてある (2026-12-03、Desktop Commander を電源投入時につなぐため)。そのため user service の runner は、電源を入れるとログインしなくても起動し、ログアウトしても動き続ける
+- runner は `enable` のままなので、**止めたまま再起動しても起動する**。長い GPU 作業の途中で Ubuntu-Desktop を再起動したら、上の手順でもう一度止める (repo 変数を `0` にしてあれば、PR の job は送られてこない)
+- Desktop Commander も user service (`desktop-commander.service`、`~/desktop-commander` に入れた版を動かす) で、電源投入時に起動する。止めたいときは `systemctl --user stop desktop-commander`
 - このリポジトリは公開されているので、fork PR の承認は「外部の貢献者すべて」(`all_external_contributors`) にしてある。外部の PR は、承認するまで self-hosted runner で動かない
 
 ## Timeout (PR #324 [Issue #321 follow-up] で導入)
