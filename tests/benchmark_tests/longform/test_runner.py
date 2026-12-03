@@ -232,7 +232,22 @@ def test_records_the_energy_and_the_raw_asr_output_of_each_vad_segment(tmp_path:
     }
     assert details[2]["confidence"] is None
     assert details[0]["energy_dbfs"] > -45.0 > details[2]["energy_dbfs"]
+    # どの区間にも、CLI の後段にかけた時間が残る (EnergyGate で落ちた区間も。#488 段階 3)
+    assert all(isinstance(d["process_sec"], float) and d["process_sec"] >= 0 for d in details)
     assert load_hypotheses(dest, videos)["AAAAAAAAAAA"] == [(0.0, 0.7, "区間1")]
+
+
+def test_a_record_with_a_broken_process_time_is_not_scored(tmp_path: Path, fake_cli) -> None:
+    """区間の処理の時間が負や数でない記録は、ほかの項目と同じく読まない (#488 段階 3)。"""
+    audio_dir, out_dir, videos = _two_videos(tmp_path)
+    dest = transcribe_videos(EngineSpec("qwen3asr"), videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+    path = dest / "AAAAAAAAAAA.json"
+    record = json.loads(path.read_text(encoding="utf-8"))
+    for bad in (-1.0, "0.1"):
+        record["segment_details"][0]["process_sec"] = bad
+        path.write_text(json.dumps(record), encoding="utf-8")
+        with pytest.raises(ValueError, match="segment_details"):
+            load_hypotheses(dest, videos)
 
 
 def test_non_finite_confidence_is_strict_json_and_reads_back_to_the_same_decision(
@@ -713,7 +728,7 @@ def test_device_takes_the_cli_choices_only() -> None:
 
 
 def test_max_speech_option_changes_only_the_cap_and_the_label() -> None:
-    from benchmarks.longform.runner import _with_max_speech
+    from benchmarks.longform.runner import _with_vad_config
     from livecap_cli.vad import VADConfig, VADFileSegmenter
 
     spec = EngineSpec.parse("qwen3asr", max_speech_ms=20000)
@@ -735,7 +750,7 @@ def test_max_speech_option_changes_only_the_cap_and_the_label() -> None:
     from livecap_cli.vad import VADProcessor
 
     original = VADFileSegmenter(VADProcessor(config=VADConfig(threshold=0.3, min_silence_ms=250), backend=Backend()))
-    capped = _with_max_speech(original, 2000)
+    capped = _with_vad_config(original, max_speech_ms=2000)
     assert capped._vad.config.max_speech_ms == 2000
     assert capped._vad.config.threshold == 0.3 and capped._vad.config.min_silence_ms == 250
     assert capped._vad._backend is original._vad._backend
@@ -743,6 +758,95 @@ def test_max_speech_option_changes_only_the_cap_and_the_label() -> None:
     segments = capped(np.zeros(RATE * 7, dtype=np.float32), RATE)
     assert len(segments) >= 3
     assert max(end - start for start, end in segments) <= 2.1
+
+
+def test_min_silence_option_merges_segments_and_is_in_the_label() -> None:
+    """区間を閉じるまでの無音の長さを変えると、短い間で区間が切れなくなる。ほかの値は preset のまま (#488 段階 3)。"""
+    from benchmarks.longform.runner import _with_vad_config
+    from livecap_cli.vad import VADConfig, VADFileSegmenter, VADProcessor
+
+    assert EngineSpec.parse("qwen3asr", min_silence_ms=1000).label == "qwen3asr-sil1000ms"
+    assert EngineSpec.parse("qwen3asr", max_speech_ms=15000, min_silence_ms=500).label == "qwen3asr-max15000ms-sil500ms"
+    with pytest.raises(ValueError):
+        EngineSpec.parse("qwen3asr", min_silence_ms=0)
+
+    class Backend:
+        """1 秒話して 0.32 秒黙る、をくり返す (1 フレーム 32 ms)。"""
+
+        name = "fake"
+        frame_size = 512
+
+        def __init__(self) -> None:
+            self.frame = 0
+
+        def process(self, frame):
+            self.frame += 1
+            return 1.0 if self.frame % 41 < 31 else 0.0
+
+        def reset(self):
+            self.frame = 0
+
+    config = VADConfig(threshold=0.5, min_silence_ms=250, speech_pad_ms=64)
+    original = VADFileSegmenter(VADProcessor(config=config, backend=Backend()))
+    merged = _with_vad_config(original, min_silence_ms=1000)
+    assert merged._vad.config.min_silence_ms == 1000
+    assert (merged._vad.config.threshold, merged._vad.config.speech_pad_ms) == (0.5, 64)
+    assert merged._vad.config.max_speech_ms == original._vad.config.max_speech_ms
+    audio = np.zeros(RATE * 8, dtype=np.float32)
+    assert len(original(audio, RATE)) >= 5  # 0.32 秒の間ごとに切れる
+    assert len(merged(audio, RATE)) == 1  # 1 秒より短い間では切れない
+
+
+def _timed_record(spans: list[list], process_secs: list[float] | None) -> dict:
+    """区間の記録と、区間ごとの処理の時間 (``None`` なら記録を足す前の形) を持つ動画の記録。"""
+    confidence = {
+        "no_speech_prob": None, "avg_logprob": -0.1, "compression_ratio": None, "token_confidence_mean": None, "raw": {},
+    }
+    details = []
+    for n, (_, _, outcome) in enumerate(spans):
+        asr_called = not outcome.startswith("energy_gate")
+        detail = {
+            "energy_dbfs": -20.0, "text": "はい" if asr_called else None, "confidence": confidence if asr_called else None,
+        }
+        if process_secs is not None:
+            detail["process_sec"] = process_secs[n]
+        details.append(detail)
+    return {
+        "success": True, "error": None, "elapsed_sec": 1.0, "duration_sec": 10.0, "drop_counts": {},
+        "segments": [[s, e, "はい"] for s, e, o in spans if o == "asr"], "vad_segments": spans, "segment_details": details,
+    }
+
+
+def test_caption_wait_is_estimated_from_the_segment_times(tmp_path: Path) -> None:
+    """字幕が確定するまでの待ちを、区間を閉じた時刻と区間ごとの処理の時間から推定する (#488 段階 3)。
+
+    区間は閉じた時刻に処理を始め、前の区間の処理が終わっていなければ待つ。字幕を出した区間の各時点の待ちを、
+    話した時間で重み付けして P50 / P95 を出す。
+    """
+    from benchmarks.common.yodas2 import Yodas2Segment
+
+    reference = (Yodas2Segment(0.0, 1.0, "はい"),)
+    videos = [Yodas2Video("TIMEDTIMEDT", "test", "1", 10.0, "other", (), -20.0, "ja000", "00000001", reference)]
+    spans = [[0.0, 2.0, "asr"], [2.0, 3.0, "asr"], [5.0, 6.0, "energy_gate:low_rms"], [6.0, 8.0, "asr"]]
+    for label, secs in (("timed", [1.5, 0.5, 0.0, 0.2]), ("untimed", None)):
+        (tmp_path / label).mkdir()
+        (tmp_path / label / "run.json").write_text(json.dumps({"load_sec": 1.0}), encoding="utf-8")
+        (tmp_path / label / "TIMEDTIMEDT.json").write_text(json.dumps(_timed_record(spans, secs)), encoding="utf-8")
+
+    results = summarize(tmp_path, ["timed", "untimed"], videos, split="test", dataset=YODAS2)["results"]
+
+    # 確定の時刻: 1 つ目 2.0 + 1.5 = 3.5、2 つ目は 1 つ目を待って 3.5 + 0.5 = 4.0、EnergyGate の区間は字幕を出さない、
+    # 4 つ目 8.0 + 0.2 = 8.2。待ちは [1.5, 3.5]・[1.0, 2.0]・[0.2, 2.2] に一様 (重み 2・1・2)
+    assert results["timed"]["speed"]["caption_wait_sec"] == {"p50": 1.73, "p95": 3.25, "max": 3.5}
+    # 処理の時間の記録が無い結果には、項目ごと出さない (記録を足す前の集計の形を変えない)
+    assert "caption_wait_sec" not in results["untimed"]["speed"]
+    md = (tmp_path / "summary.md").read_text(encoding="utf-8")
+    assert "## 字幕が確定するまでの待ち (推定、秒)" in md
+    assert "| `timed` | 1.73 | 3.25 | 3.5 |" in md and "| `untimed` | — | — | — |" in md
+
+    # どの結果にも処理の時間が無ければ、節を出さない
+    summarize(tmp_path, ["untimed"], videos, split="test", dataset=YODAS2)
+    assert "字幕が確定するまでの待ち" not in (tmp_path / "summary.md").read_text(encoding="utf-8")
 
 
 def test_vad_stats_are_not_shown_for_part_of_the_videos(tmp_path: Path) -> None:

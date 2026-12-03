@@ -68,9 +68,11 @@ VAD_BACKENDS = ("silero", "tenvad", "webrtc")
 class EngineSpec:
     """測る ASR。``model_size`` は ``whispers2t`` だけが使う (CLI の ``--model-size``)。
 
-    次の 3 つは実験用で、``None`` なら CLI の既定と同じ。変えたものは ``label`` に付き、結果を分けて保存する。
+    次の 4 つは実験用で、``None`` なら CLI の既定と同じ。変えたものは ``label`` に付き、結果を分けて保存する。
 
     - ``max_speech_ms``: VAD の区間の長さの上限 (CLI には無い)。``None`` なら preset の値
+    - ``min_silence_ms``: VAD が区間を閉じるまでの無音の長さ (CLI には無い)。``None`` なら preset の値。
+      長くすると、短い間で区間が切れず、まとまる (#488 段階 3)
     - ``vad``: VAD の backend (CLI の ``--vad``)。``None`` なら ``auto`` (言語と engine で決める)。
       backend を変えても、その backend の、その engine 用の preset を使う
     - ``engine_min_rms``: EnergyGate の閾値 (dBFS、CLI の ``--engine-min-rms``)。``-inf`` で外す
@@ -81,12 +83,15 @@ class EngineSpec:
     max_speech_ms: int | None = None
     vad: str | None = None
     engine_min_rms: float | None = None
+    min_silence_ms: int | None = None
 
     @property
     def label(self) -> str:
         label = f"{self.engine_id}-{self.model_size}" if self.model_size else self.engine_id
         if self.max_speech_ms is not None:
             label += f"-max{self.max_speech_ms}ms"
+        if self.min_silence_ms is not None:
+            label += f"-sil{self.min_silence_ms}ms"
         if self.vad is not None:
             label += f"-vad{self.vad}"
         if self.engine_min_rms is not None:
@@ -101,6 +106,7 @@ class EngineSpec:
         max_speech_ms: int | None = None,
         vad: str | None = None,
         engine_min_rms: float | None = None,
+        min_silence_ms: int | None = None,
     ) -> EngineSpec:
         """``"qwen3asr_large"`` や ``"whispers2t:large-v3"`` を読む。"""
         engine_id, _, size = text.partition(":")
@@ -108,12 +114,14 @@ class EngineSpec:
             raise ValueError(f"empty engine id in {text!r}")
         if max_speech_ms is not None and max_speech_ms <= 0:
             raise ValueError(f"max_speech_ms must be positive, got {max_speech_ms}")
+        if min_silence_ms is not None and min_silence_ms <= 0:
+            raise ValueError(f"min_silence_ms must be positive, got {min_silence_ms}")
         if vad is not None and vad not in VAD_BACKENDS:
             raise ValueError(f"vad must be one of {VAD_BACKENDS}, got {vad!r}")
         # CLI と同じく、NaN と +inf は受け付けない (-inf は EnergyGate を外す)
         if engine_min_rms is not None and (math.isnan(engine_min_rms) or engine_min_rms == math.inf):
             raise ValueError(f"engine_min_rms must be a number or -inf, got {engine_min_rms}")
-        return cls(engine_id, size or None, max_speech_ms, vad, engine_min_rms)
+        return cls(engine_id, size or None, max_speech_ms, vad, engine_min_rms, min_silence_ms)
 
 
 class _RecordingEngine:
@@ -136,16 +144,14 @@ class _RecordingEngine:
         return getattr(self._engine, name)
 
 
-def _with_max_speech(segmenter, max_speech_ms: int):
-    """CLI と同じ preset の VAD を、区間の長さの上限だけ変えて作り直す。"""
+def _with_vad_config(segmenter, **changes: int):
+    """CLI と同じ preset の VAD を、``changes`` の値 (``max_speech_ms``・``min_silence_ms``) だけ変えて作り直す。"""
     from dataclasses import replace
 
     from livecap_cli.vad import VADFileSegmenter, VADProcessor
 
     processor = segmenter._vad  # CLI の _build_file_segmenter が作った VADProcessor
-    return VADFileSegmenter(
-        VADProcessor(config=replace(processor.config, max_speech_ms=max_speech_ms), backend=processor._backend)
-    )
+    return VADFileSegmenter(VADProcessor(config=replace(processor.config, **changes), backend=processor._backend))
 
 
 def build_transcribe_args(spec: EngineSpec, *, device: str = "auto", language: str = "ja"):
@@ -340,9 +346,18 @@ def _is_detail(item: Any, outcome: str) -> bool:
 
     engine が区間を 2 つ以上の部分に分けて書き起こしたときだけ、``parts`` (部分ごとの文・時刻・confidence) と
     ``part_separator`` もある (#518。confidence filter は部分ごとに判定する)。
+
+    ``process_sec`` は、CLI の後段 (EnergyGate・ASR・confidence filter) がその区間にかけた時間 (秒)。字幕が
+    確定するまでの待ちの推定に使う (#488 段階 3)。記録を足す前の記録には無い。
     """
+    if not isinstance(item, dict):
+        return False
     keys = {"energy_dbfs", "text", "confidence"}
-    if not (isinstance(item, dict) and set(item) in (keys, keys | {"parts", "part_separator"})):
+    if "process_sec" in item:
+        if not (_is_number(item["process_sec"]) and item["process_sec"] >= 0):
+            return False
+        keys |= {"process_sec"}
+    if set(item) not in (keys, keys | {"parts", "part_separator"}):
         return False
     if not _is_number(item["energy_dbfs"]):
         return False
@@ -507,12 +522,17 @@ def transcribe_videos(
     args = build_transcribe_args(spec, device=device, language=dataset.language)
     # CLI の _transcribe_file と同じ部品・同じ順序 (segmenter → preprocessor → engine → transcriber)
     segmenter = cli._build_file_segmenter(args)
-    if spec.max_speech_ms is not None:
-        segmenter = _with_max_speech(segmenter, spec.max_speech_ms)
+    vad_changes = {
+        key: value
+        for key, value in (("max_speech_ms", spec.max_speech_ms), ("min_silence_ms", spec.min_silence_ms))
+        if value is not None
+    }
+    if vad_changes:
+        segmenter = _with_vad_config(segmenter, **vad_changes)
     vad = getattr(segmenter, "_vad", None)  # VADFileSegmenter の VADProcessor (テストの偽物には無い)
     settings = {
         "args": {k: _json_value(getattr(args, k)) for k in _RECORDED_ARGS},
-        # 実際に使った VAD の設定 (preset の値と、上限を変えたときはその値)
+        # 実際に使った VAD の設定 (preset の値と、上限や無音の長さを変えたときはその値)
         "vad_config": None if vad is None else {k: getattr(vad.config, k) for k in vad.config.__slots__},
         "vad_backend": None if vad is None else vad._backend.name,
         # engine の書き起こし方の世代 (同じ引数でも、#518 の前後の WhisperS2T の記録を混ぜない)
@@ -594,11 +614,14 @@ def transcribe_videos(
                 }
                 _details.append(detail)
                 recorder.last = None
+                # CLI の後段がこの区間にかけた時間。リアルタイムで字幕が確定するまでの待ちを推定する (#488 段階 3)
+                segment_started = time.perf_counter()
                 try:
                     outcome = _base(audio, sample_rate)
                 except Exception:
                     _out.append("error")
                     raise
+                detail["process_sec"] = round(time.perf_counter() - segment_started, 4)
                 if recorder.last is not None:  # ASR を呼んだ (EnergyGate で落ちなかった)
                     detail["text"] = recorder.last.text
                     detail["confidence"] = _confidence_json(recorder.last.engine_confidence)
