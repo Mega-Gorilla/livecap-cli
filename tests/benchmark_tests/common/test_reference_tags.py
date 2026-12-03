@@ -57,3 +57,10 @@ def test_errors_on_an_unscored_span_are_not_counted_but_errors_elsewhere_are() -
     )
     # ASR がその区間に何も出さなくても、誤りにしない
     assert count_errors_in_parts(parts, "we sold units last year", lang="en") == ErrorCounts(reference_length=5)
+    # strict_insertions では、印 (1 語) に当たった 1 語だけを数えず、余分に出た語は挿入として数える (PR #523 F1)
+    assert count_errors_in_parts(parts, "we sold many many units last week", lang="en", strict_insertions=True) == ErrorCounts(
+        substitutions=1, insertions=1, reference_length=5
+    )
+    assert count_errors_in_parts(parts, "we sold units last year", lang="en", strict_insertions=True) == ErrorCounts(
+        reference_length=5
+    )

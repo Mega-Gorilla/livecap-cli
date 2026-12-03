@@ -647,6 +647,27 @@ def test_english_data_is_transcribed_in_english_and_recorded(tmp_path: Path, fak
         transcribe_videos(EngineSpec("qwen3asr"), [_video("CCCCCCCCCCC")], dataset=dipco, audio_dir=tmp_path, out_dir=tmp_path / "o")
 
 
+@pytest.mark.parametrize(
+    ("dataset", "listed_sec", "rate", "expected"),
+    [
+        ("dipco", 60.0, RATE, "3.000 s long, but the manifest says 60.000 s"),
+        ("dipco", 3.0, 44100, "not a 16000 Hz mono PCM_16 WAV"),
+        ("earnings22", 60.0, RATE, "3.000 s long, but the manifest says 60.000 s"),
+    ],
+)
+def test_english_audio_that_does_not_match_the_manifest_is_not_transcribed(
+    tmp_path: Path, fake_cli, dataset: str, listed_sec: float, rate: int, expected: str
+) -> None:
+    """一覧で 60 秒の音声に 3 秒の WAV を置いても、書き起こして 60 秒の RTF を出さない (PR #523 F2)。"""
+    sf.write(tmp_path / "CCCCCCCCCCC.wav", np.zeros(int(3.0 * rate), dtype=np.float32), rate, subtype="PCM_16")
+    with pytest.raises(ValueError, match=f"do not match the manifest \\(first: CCCCCCCCCCC: {expected}.*prepare_{dataset}"):
+        transcribe_videos(
+            EngineSpec("qwen3asr"), [_video("CCCCCCCCCCC", listed_sec)], dataset=DATASETS[dataset],
+            audio_dir=tmp_path, out_dir=tmp_path / "o",
+        )
+    assert fake_cli.calls == 0 and not (tmp_path / "o").exists()
+
+
 def test_failed_transcription_is_not_scored_as_empty(tmp_path: Path) -> None:
     run_dir = tmp_path / "x"
     run_dir.mkdir()

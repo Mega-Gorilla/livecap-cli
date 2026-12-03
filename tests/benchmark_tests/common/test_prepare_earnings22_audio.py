@@ -78,3 +78,20 @@ def test_convert_makes_16k_mono_without_changing_the_level(tmp_path: Path) -> No
     assert (out_rate, info.channels, info.subtype) == (16000, 1, "PCM_16")
     assert seconds == pytest.approx(1.0) and len(audio) == 16000
     assert np.abs(audio).max() == pytest.approx(0.25, abs=0.01)
+
+
+def _prepared_call(out: Path, seconds: float) -> dict[str, str]:
+    (out / "references").mkdir(parents=True)
+    (out / "references" / "1234567.nlp").write_bytes(b"token|speaker\n")
+    sf.write(out / "1234567.wav", np.zeros(int(seconds * 16000), dtype=np.int16), 16000, subtype="PCM_16")
+    return {"file_id": "1234567", "duration_sec": "60.0", "reference_sha256": hashlib.sha256(b"token|speaker\n").hexdigest()}
+
+
+def test_a_prepared_call_is_reused_only_when_audio_and_reference_match(tmp_path: Path) -> None:
+    """一覧の長さと合わない WAV は作り直す。mp3 の復号の違いの分 (0.5 秒まで) は許す (PR #523 F2)。"""
+    row = _prepared_call(tmp_path, 60.3)
+    assert prepare._problem(row, tmp_path) is None
+    sf.write(tmp_path / "1234567.wav", np.zeros(3 * 16000, dtype=np.int16), 16000, subtype="PCM_16")
+    assert "audio 3.000 s long" in prepare._problem(row, tmp_path)
+    (tmp_path / "references" / "1234567.nlp").write_bytes(b"other\n")
+    assert prepare._problem(row, tmp_path) == "reference missing or differs from the manifest"

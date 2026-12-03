@@ -8,13 +8,17 @@
 - **採点から外す区切り** (YODAS2 の最終評価用の 3 区間、表記を除く条件ではさらに 19 区間。英語のデータでは
   書かれていない話し声の印) は、ASR の出力を時刻で切らずに全体どうしを突き合わせ、外す区切りに当たった誤りだけを
   数えない。ASR の区間の切り方 (VAD の区間の長さ) に結果が依らないので、区間の長さが違う ASR や VAD の設定を
-  同じ物差しで比べられる。外す区切りの境目についた挿入も数えないので、その分だけ近似である
+  同じ物差しで比べられる。外す区切りに当たったかは文の上の並びで決まり、時刻では決まらない。そのため近似である:
+  外す区切りに接する挿入を数えないと (日本語の値と、英語の ``plain``)、別の時刻に出た余分な語も並びの上で接すれば
+  数えない。数えると (英語の主の値 ``plain-strict``)、外す区切りの話し声を ASR が多めに書き起こした分も数える
 - 全体の値は件数を足して出し (誤りの総数 ÷ 正解の総数)、まとまり (話者など) ごとの値の平均も並べる
 
 日本語の主の値は :data:`MAIN_CONDITION` (片方にしか無い口ぐせを数えない、表記だけ違う区間を除く)。人が付けた
 字幕は口ぐせを省くのが普通で、そのまま比べると口ぐせを落とす ASR が有利になるため
 (``docs/guides/benchmark/yodas2-longform-dataset.md`` 5.6)。英語は :data:`EN_MAIN_CONDITION` (採点の正規化だけ。
-英語の口ぐせ (uh / um など) と数字は、Whisper の英語の正規化が先にそろえる)。
+英語の口ぐせ (uh / um など) と数字は、Whisper の英語の正規化が先にそろえる。書かれていない話し声の印に接する挿入も
+数える)。英語の印は日本語の外す区間より多い (DiPCo の調整用で 802 個) ので、接する挿入を上限なく数えない値を主にすると、
+余分な語を多く出す設定ほど有利になりうるため (PR #523 F1)。
 """
 
 from __future__ import annotations
@@ -42,14 +46,22 @@ HypSegment = tuple[float, float, str]
 
 @dataclass(frozen=True)
 class ScoreCondition:
-    """比べ方。``variant`` は :data:`~benchmarks.common.error_breakdown.VARIANTS` のどれか。"""
+    """比べ方。
+
+    - ``variant``: :data:`~benchmarks.common.error_breakdown.VARIANTS` のどれか
+    - ``include_notation``: 表記だけ違う区間も採点するか (日本語だけの区別)
+    - ``strict_insertions``: 採点から外す区切りに接する挿入も数えるか
+      (:func:`~benchmarks.common.error_breakdown.count_errors_in_parts`)
+    """
 
     variant: str
     include_notation: bool
+    strict_insertions: bool = False
 
     @property
     def key(self) -> str:
-        return f"{self.variant}{'' if self.include_notation else '-notation_excluded'}"
+        notation = "" if self.include_notation else "-notation_excluded"
+        return f"{self.variant}{notation}{'-strict' if self.strict_insertions else ''}"
 
 
 #: 日本語の主の値: 片方にしか無い口ぐせを数えない、表記だけ違う区間 (コードや URL の読み上げなど) を除く
@@ -58,10 +70,11 @@ MAIN_CONDITION = ScoreCondition("fillers", include_notation=False)
 CONDITIONS: tuple[ScoreCondition, ...] = (MAIN_CONDITION,) + tuple(
     ScoreCondition(v, n) for n in (True, False) for v in VARIANTS if (v, n) != ("fillers", False)
 )
-#: 英語の主の値。口ぐせ・数字・表記の区別は日本語だけのもので、英語では ``plain`` と同じ値になるので並べない
-EN_MAIN_CONDITION = ScoreCondition("plain", include_notation=True)
-#: 英語で出す比べ方
-EN_CONDITIONS: tuple[ScoreCondition, ...] = (EN_MAIN_CONDITION,)
+#: 英語の主の値: 書かれていない話し声の印に接する挿入も数える。口ぐせ・数字・表記の区別は日本語だけのもので、
+#: 英語では ``plain`` と同じ値になるので並べない
+EN_MAIN_CONDITION = ScoreCondition("plain", include_notation=True, strict_insertions=True)
+#: 英語で出す比べ方 (主の値を先頭に)。印に接する挿入を数えない値も並べ、印の扱いで値が動く幅を見る
+EN_CONDITIONS: tuple[ScoreCondition, ...] = (EN_MAIN_CONDITION, ScoreCondition("plain", include_notation=True))
 
 
 @dataclass(frozen=True)
@@ -115,7 +128,9 @@ def score_engine(
     for video in videos:
         hyp = " ".join(text for _, _, text in hypotheses[video.audio_id] if text)
         parts = video.reference_parts(include_notation=condition.include_notation)
-        counts = count_errors_in_parts(parts, hyp, lang=lang, variant=condition.variant)
+        counts = count_errors_in_parts(
+            parts, hyp, lang=lang, variant=condition.variant, strict_insertions=condition.strict_insertions
+        )
         by_video[video.audio_id] = counts
         per_speaker.setdefault(video.speaker, []).append(counts)
     by_speaker = {spk: aggregate(cs) for spk, cs in per_speaker.items()}

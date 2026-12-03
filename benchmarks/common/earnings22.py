@@ -32,6 +32,7 @@ __all__ = [
     "AUDIO_DIR",
     "DATA_DIR",
     "DROPPED_TAGS",
+    "DURATION_TOLERANCE_SEC",
     "SOURCE_COMMIT",
     "SOURCE_REPO",
     "SPLITS",
@@ -56,6 +57,10 @@ SOURCE_COMMIT = "c05ab6fd8b4b627d123c922a22a39e993dd37635"
 UNSCORED_TAGS = frozenset({"<inaudible>", "<unk>", "<crosstalk>"})
 #: 消す印 (話し声でないもの、前の語に付けた注記)
 DROPPED_TAGS = frozenset({"<laugh>", "<silence>", "<affirmative>"})
+#: 用意した音声の長さと一覧の長さの許す差 (秒)。mp3 の復号 (libsndfile の mpg123) の版によって、先頭と末尾の
+#: 詰め物の扱いが変わり、長さが数十ミリ秒ずれうる (1 フレームは 16 kHz の mp3 で 36 ミリ秒)。別の音声や途中で
+#: 切れた音声は、これより大きくずれる
+DURATION_TOLERANCE_SEC = 0.5
 
 _TAG = re.compile(r"<[^<>\s]*>")
 

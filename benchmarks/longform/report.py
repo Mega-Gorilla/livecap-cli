@@ -14,9 +14,6 @@ from .scoring import score_engine
 
 __all__ = ["summarize"]
 
-#: 日本語だけで並べて出す値 (表の見出しと比べ方)。英語ではどれも主の値と同じになるので出さない
-_JA_EXTRA_COLUMNS = (("そのまま", "plain"), ("数字をそろえる", "digits"), ("読みで比べる", "kana"))
-
 
 def _speed(run_dir: Path, videos: Sequence[LongformRecording]) -> dict:
     elapsed = duration = 0.0
@@ -102,7 +99,7 @@ def summarize(
     (out_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
 
     metric, label_s = dataset.metric, dataset.speaker_label
-    extra = _JA_EXTRA_COLUMNS if dataset.language == "ja" else ()
+    extra = dataset.extra_columns
     ranked = sorted(labels, key=lambda lb: results[lb]["scores"][main.key]["pooled"]["rate"])
     lines = [
         f"# 長尺の評価: {dataset.title} `{split}` ({len(videos)} 本、{len(speakers)} {dataset.speaker_unit}、{hours:.1f} 時間)",
@@ -129,10 +126,9 @@ def summarize(
             f"{'' if gpu is None else round(gpu)} | {sp['segment_sec_median']:.1f} / {sp['segment_sec_max']:.0f} "
             f"({'VAD' if sp['segment_basis'] == 'vad' else '出力'}) |"
         )
-    notes = "".join(f"「{head}」" for head, _ in extra)
     lines += [
         "",
-        (f"{notes}は、表記だけ違う区間も含めた値。" if extra else "")
+        dataset.extra_note
         + "GPU は torch が確保した量の最大で、CTranslate2 (whispers2t) や ONNX Runtime の分は数えない。"
         "区間の長さは、全部の動画に VAD の区間ごとの記録 (`vad_segments`) があれば落ちた区間も含めた VAD の区間 (VAD)、"
         "1 本でも無ければ ASR の出力の残った区間 (出力) の長さ。",

@@ -33,6 +33,7 @@ __all__ = [
     "AUDIO_DIR",
     "DATA_DIR",
     "DROPPED_TAGS",
+    "DURATION_TOLERANCE_SEC",
     "SPLITS",
     "UNSCORED_TAGS",
     "DipcoSession",
@@ -53,6 +54,9 @@ SPLITS = ("test", "dev")
 UNSCORED_TAGS = frozenset({"[unintelligible]"})
 #: 消す印 (話し声でない: 話し手の出した雑音、笑い)
 DROPPED_TAGS = frozenset({"[noise]", "[laugh]"})
+#: 用意した音声の長さと一覧の長さの許す差 (秒)。足した音声は、SHA-256 を照らした元のファイルから決まるので、
+#: サンプル数まで一致する
+DURATION_TOLERANCE_SEC = 0.0
 
 _TAG = re.compile(r"\[[^\]]*\]")
 _TIME = re.compile(r"^(\d+):(\d{2}):(\d{2}(?:\.\d+)?)$")

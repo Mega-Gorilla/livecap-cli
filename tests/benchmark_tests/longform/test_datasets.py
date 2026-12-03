@@ -19,7 +19,7 @@ from benchmarks.common.yodas2 import Yodas2Segment, Yodas2Video  # noqa: E402
 from benchmarks.longform.__main__ import DEFAULT_OUT, default_out_dir, main  # noqa: E402
 from benchmarks.longform.datasets import DATASETS, DEFAULT_DATASET, get_dataset  # noqa: E402
 from benchmarks.longform.report import summarize  # noqa: E402
-from benchmarks.longform.scoring import EN_MAIN_CONDITION, score_engine  # noqa: E402
+from benchmarks.longform.scoring import EN_CONDITIONS, EN_MAIN_CONDITION, score_engine  # noqa: E402
 
 GOLDEN = Path(__file__).resolve().parent / "golden"
 
@@ -56,6 +56,15 @@ class TestRegistry:
         }
         assert DATASETS["dipco"].main_condition == DATASETS["earnings22"].main_condition == EN_MAIN_CONDITION
         assert DATASETS["yodas2-ja"].main_condition.key == "fillers-notation_excluded"
+        # 英語の主の値は、書かれていない話し声の印に接する挿入も数える。数えない値も並べる (PR #523 F1)
+        assert [c.key for c in EN_CONDITIONS] == ["plain-strict", "plain"]
+        assert [key for _, key in DATASETS["dipco"].extra_columns] == ["plain"]
+
+    def test_prepared_audio_is_checked_only_where_the_manifest_length_is_exact(self) -> None:
+        """DiPCo はサンプル数まで、Earnings-22 は mp3 の復号の違いの分まで。YODAS2 は確かめない (PR #523 F2)。"""
+        assert {n: d.duration_tolerance_sec for n, d in DATASETS.items()} == {
+            "yodas2-ja": None, "dipco": 0.0, "earnings22": 0.5,
+        }
 
     def test_unknown_names_and_splits_stop(self) -> None:
         with pytest.raises(ValueError, match="unknown dataset"):
@@ -94,7 +103,7 @@ class TestCli:
 
         summary = json.loads((tmp_path / "dipco" / "dev" / "summary.json").read_text(encoding="utf-8"))
         assert (summary["dataset"], summary["language"], summary["split"]) == ("dipco", "en", "dev")
-        assert summary["results"]["fake-asr"]["scores"]["plain"]["pooled"]["rate"] == 0.0
+        assert summary["results"]["fake-asr"]["scores"]["plain-strict"]["pooled"]["rate"] == 0.0
         assert "WER" in capsys.readouterr().out
 
 
@@ -116,6 +125,23 @@ class TestEnglishScoring:
             substitutions=1, reference_length=4
         )
 
+    def test_insertions_at_another_time_are_counted_even_next_to_unscored_speech(self) -> None:
+        """印とは別の時刻に出た余分な語は、文の上で印の隣に並んでも、主の値では数える (PR #523 F1)。
+
+        書かれていない話し声は 4〜5 秒、ASR が誤って出した 50 語は 2〜3 秒。時刻を見ない突き合わせでは、50 語が印の
+        隣に並ぶ。印は 1 語として扱うので、1 語は印に当たって数えず、残りの 49 語を挿入として数える。
+        """
+        session = _session(
+            "S90", [(0.0, 2.0, "P01", "hello there everyone"), (4.0, 5.0, "P02", "[unintelligible]"), (6.0, 8.0, "P01", "good night")]
+        )
+        hyp = {"S90": [(0.0, 2.0, "Hello there, everyone."), (2.0, 3.0, "wrong " * 50), (6.0, 8.0, "Good night.")]}
+        main, lenient = (score_engine([session], hyp, c, lang="en").pooled for c in EN_CONDITIONS)
+        assert main == ErrorCounts(insertions=49, reference_length=5)
+        assert lenient == ErrorCounts(reference_length=5)  # 印に接する挿入を数えない値は、上限なく数えない
+        # ASR が印の話し声に何も出さなければ、どちらも誤りにしない
+        quiet = {"S90": [(0.0, 2.0, "Hello there, everyone."), (6.0, 8.0, "Good night.")]}
+        assert {score_engine([session], quiet, c, lang="en").pooled for c in EN_CONDITIONS} == {ErrorCounts(reference_length=5)}
+
     def test_english_summary_reports_wer_by_group(self, tmp_path: Path) -> None:
         a = _session("S90", [(0.0, 2.0, "P01", "good evening everyone")])
         b = _session("S91", [(0.0, 2.0, "P05", "thank you very much")], participants=("P05", "P06", "P07", "P08"))
@@ -126,15 +152,16 @@ class TestEnglishScoring:
         )
         summary = summarize(tmp_path, ["fake-asr"], [a, b], split="dev", dataset=DATASETS["dipco"])
 
-        assert (summary["dataset"], summary["language"], summary["main_condition"]) == ("dipco", "en", "plain")
+        assert (summary["dataset"], summary["language"], summary["main_condition"]) == ("dipco", "en", "plain-strict")
         scores = summary["results"]["fake-asr"]["scores"]
-        assert list(scores) == ["plain"]
-        assert scores["plain"]["pooled"]["rate"] == pytest.approx(1 / 7)
-        assert scores["plain"]["by_speaker"]["P05-P08"]["rate"] == pytest.approx(1 / 4)
+        assert list(scores) == ["plain-strict", "plain"]
+        assert scores["plain-strict"]["pooled"]["rate"] == scores["plain"]["pooled"]["rate"] == pytest.approx(1 / 7)
+        assert scores["plain-strict"]["by_speaker"]["P05-P08"]["rate"] == pytest.approx(1 / 4)
         md = (tmp_path / "summary.md").read_text(encoding="utf-8")
         assert md.startswith("# 長尺の評価: DiPCo 英語 (近くのマイクを足した音声) `dev` (2 本、2 組、")
-        assert "| ASR | WER |" in md and "## 組ごとの WER (`plain`、%)" in md and "| P01-P04 | P05-P08 |" in md
-        assert "正解の総語数" in md
+        assert "| ASR | WER | 置換 | 脱落 | 挿入 | 組平均 | 印の隣の挿入を数えない | RTF |" in md
+        assert "## 組ごとの WER (`plain-strict`、%)" in md and "| P01-P04 | P05-P08 |" in md
+        assert "正解の総語数" in md and "印のところで余分に出た語は挿入として数える" in md
         assert "数字をそろえる" not in md and "CER" not in md
 
 

@@ -37,6 +37,11 @@ class LongformDataset:
     - ``speaker_label``: まとまり (``LongformRecording.speaker``) の呼び方 (集計の表の見出し)。``speaker_unit`` は
       その数え方、``speaker_note`` は集計の説明に書く中身
     - ``conditions``: 採点の比べ方 (先頭が主の値)。``condition_note`` は主の値の説明
+    - ``extra_columns``: 集計の表で主の値と並べて出す値 (見出し、比べ方の key)。``extra_note`` はその説明
+    - ``duration_tolerance_sec``: 用意した音声の長さと一覧の長さの許す差 (秒)。書き起こしの前に、音声が
+      16 kHz・モノラル・16 bit の WAV で、長さがこの差の内かを確かめる
+      (:func:`~benchmarks.common.audio_files.prepared_wav_problem`)。``None`` なら確かめない (YODAS2 は、一覧の
+      長さが用意した WAV の長さと一致するとは限らない。取り出しの script も、1 秒以上の差を表示するだけ)
     """
 
     name: str
@@ -51,6 +56,9 @@ class LongformDataset:
     speaker_note: str
     conditions: tuple[ScoreCondition, ...]
     condition_note: str
+    extra_columns: tuple[tuple[str, str], ...]
+    extra_note: str
+    duration_tolerance_sec: float | None
     loader: Callable[[str], Sequence[LongformRecording]]
 
     @property
@@ -78,6 +86,16 @@ class LongformDataset:
         return list(self.loader(split))
 
 
+#: 英語の主の値の、書かれていない話し声の印の扱い (:data:`~benchmarks.longform.scoring.EN_MAIN_CONDITION`)
+_EN_UNSCORED_NOTE = "印は 1 語として扱い、ASR の 1 語が印に当たれば数えない。印のところで余分に出た語は挿入として数える"
+#: 英語で主の値と並べる値: 印に接する挿入を数えない値 (日本語の外す区間と同じ扱い)
+_EN_EXTRA_COLUMNS = (("印の隣の挿入を数えない", "plain"),)
+_EN_EXTRA_NOTE = (
+    "「印の隣の挿入を数えない」は、書かれていない話し声の印に文の上で接する挿入を、数に上限なく数えない値。"
+    "印とは別の時刻に出た余分な語も数えないので、少なめに出る。主の値は、印の話し声を ASR が多めに書き起こした分も"
+    "数えるので、多めに出る。2 つの差が、印の扱いで値が動きうる幅。"
+)
+
 DATASETS: dict[str, LongformDataset] = {
     d.name: d
     for d in (
@@ -94,6 +112,9 @@ DATASETS: dict[str, LongformDataset] = {
             speaker_note="話者",
             conditions=CONDITIONS,
             condition_note="片方にしか無い口ぐせを数えない、表記だけ違う区間を除く",
+            extra_columns=(("そのまま", "plain"), ("数字をそろえる", "digits"), ("読みで比べる", "kana")),
+            extra_note="「そのまま」「数字をそろえる」「読みで比べる」は、表記だけ違う区間も含めた値。",
+            duration_tolerance_sec=None,
             loader=lambda split: yodas2.load_videos(split),
         ),
         LongformDataset(
@@ -108,7 +129,13 @@ DATASETS: dict[str, LongformDataset] = {
             speaker_unit="組",
             speaker_note="参加者の組 (4 人。S06 と S07、S09 と S10 は同じ組)",
             conditions=EN_CONDITIONS,
-            condition_note="Whisper の英語の正規化をかけて比べる。書かれていない話し声の印 (`[unintelligible]`) は採点しない",
+            condition_note=(
+                "Whisper の英語の正規化をかけて比べる。書かれていない話し声の印 (`[unintelligible]`) は採点しない。"
+                f"{_EN_UNSCORED_NOTE}"
+            ),
+            extra_columns=_EN_EXTRA_COLUMNS,
+            extra_note=_EN_EXTRA_NOTE,
+            duration_tolerance_sec=dipco.DURATION_TOLERANCE_SEC,
             loader=lambda split: dipco.load_sessions(split),
         ),
         LongformDataset(
@@ -124,8 +151,12 @@ DATASETS: dict[str, LongformDataset] = {
             speaker_note="国 (1 か国 1 本)",
             conditions=EN_CONDITIONS,
             condition_note=(
-                "Whisper の英語の正規化をかけて比べる。書かれていない話し声の印 (`<inaudible>` `<unk>` `<crosstalk>`) は採点しない"
+                "Whisper の英語の正規化をかけて比べる。書かれていない話し声の印 (`<inaudible>` `<unk>` `<crosstalk>`) は採点しない。"
+                f"{_EN_UNSCORED_NOTE}"
             ),
+            extra_columns=_EN_EXTRA_COLUMNS,
+            extra_note=_EN_EXTRA_NOTE,
+            duration_tolerance_sec=earnings22.DURATION_TOLERANCE_SEC,
             loader=lambda split: earnings22.load_calls(split),
         ),
     )

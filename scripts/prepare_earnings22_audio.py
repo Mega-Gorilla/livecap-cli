@@ -9,7 +9,9 @@
 - ``references/<id>.nlp``: 正解 (元の Earnings-22 の書き起こし、CC BY-SA 4.0)。そのまま
 - ``_source/<id>.mp3``: 取ってきた mp3 (合わせて 186 MB。次に用意し直すときに使う。消してもよい。``--cache-dir`` で場所を変えられる)
 
-取ってきたファイルは SHA-256 (と mp3 は大きさ) を一覧と照らし、違えば止まる。どれも Git に入れない
+取ってきたファイルは SHA-256 (と mp3 は大きさ) を一覧と照らし、違えば止まる。作った WAV は、16 kHz・モノラル・
+16 bit で、長さが一覧と ``DURATION_TOLERANCE_SEC`` (0.5 秒) 以内で合うかを確かめる (すでにある WAV も確かめ、
+合わなければ作り直す)。どれも Git に入れない
 (``tests/assets/prepared/`` は .gitignore に入っている)。音声の条件は元のリポジトリに書かれていない
 (``docs/guides/benchmark/english-longform-dataset.md``)。
 
@@ -33,9 +35,10 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from benchmarks.common.audio_files import write_16k_mono  # noqa: E402
+from benchmarks.common.audio_files import prepared_wav_problem, write_16k_mono  # noqa: E402
 from benchmarks.common.earnings22 import (  # noqa: E402
     AUDIO_DIR,
+    DURATION_TOLERANCE_SEC,
     SOURCE_COMMIT,
     SOURCE_REPO,
     SPLITS,
@@ -98,6 +101,15 @@ def convert(mp3: Path, dest: Path) -> float:
     return write_16k_mono(audio, rate, dest)
 
 
+def _problem(row: dict[str, str], out_dir: Path) -> str | None:
+    """すでにある音声と正解が、そのまま使えるか。使えれば ``None``、使えなければ理由を返す。"""
+    file_id = row["file_id"]
+    if not _matches(out_dir / "references" / f"{file_id}.nlp", row["reference_sha256"]):
+        return "reference missing or differs from the manifest"
+    problem = prepared_wav_problem(out_dir / f"{file_id}.wav", float(row["duration_sec"]), DURATION_TOLERANCE_SEC)
+    return None if problem is None else f"audio {problem}"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--split", choices=SPLITS, action="append", help="用意する split (複数可。既定は全部)")
@@ -113,28 +125,38 @@ def main() -> int:
         print(f"一覧に想定外の ID がある: {bad[:3]}", file=sys.stderr)
         return 2
     out_dir: Path = args.output_dir
-    todo = [
-        r for r in rows
-        if args.force
-        or not (out_dir / f"{r['file_id']}.wav").exists()
-        or not _matches(out_dir / "references" / f"{r['file_id']}.nlp", r["reference_sha256"])
-    ]
+    problems = {r["file_id"]: "--force" if args.force else _problem(r, out_dir) for r in rows}
+    todo = [r for r in rows if problems[r["file_id"]]]
     hours = sum(float(r["duration_sec"]) for r in todo) / 3600
     mb = sum(int(r["media_bytes"]) for r in todo) / 1e6
     print(f"{len(rows)} 本のうち {len(todo)} 本 ({hours:.1f} 時間、mp3 は {mb:.0f} MB) を用意する ({SOURCE_REPO} {SOURCE_COMMIT[:7]})")
+    for r in todo:
+        if (out_dir / f"{r['file_id']}.wav").exists() and not args.force:
+            print(f"  {r['file_id']}: 用意したものを作り直す ({problems[r['file_id']]})")
     if args.dry_run or not todo:
         return 0
     cache: Path = args.cache_dir or out_dir / "_source"
+    failed: list[str] = []
     for n, row in enumerate(todo, 1):
         file_id = row["file_id"]
         fetch(_reference_url(file_id), out_dir / "references" / f"{file_id}.nlp", row["reference_sha256"])
         mp3 = fetch(
             _media_url(file_id), cache / f"{file_id}.mp3", row["media_sha256"], int(row["media_bytes"])
         )
-        seconds = convert(mp3, out_dir / f"{file_id}.wav")
+        wav = out_dir / f"{file_id}.wav"
+        seconds = convert(mp3, wav)
         expected = float(row["duration_sec"])
-        note = "" if abs(seconds - expected) < 0.01 else f"  (一覧の長さ {expected:.2f} 秒と違う)"
+        problem = prepared_wav_problem(wav, expected, DURATION_TOLERANCE_SEC)
+        if problem is not None:  # 一覧と合わない音声を、用意できたものとして残さない
+            wav.unlink()
+            failed.append(file_id)
+            print(f"[{n}/{len(todo)}] {file_id}: 作った音声が一覧と合わない ({problem})", file=sys.stderr, flush=True)
+            continue
+        note = "" if abs(seconds - expected) < 0.01 else f"  (一覧の長さと {seconds - expected:+.3f} 秒違う)"
         print(f"[{n}/{len(todo)}] {file_id} ({row['country']}): {seconds:.1f} 秒{note}", flush=True)
+    if failed:
+        print(f"用意できなかった音声: {failed}", file=sys.stderr)
+        return 1
     print(f"完了: {out_dir}")
     return 0
 

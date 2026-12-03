@@ -33,6 +33,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Sequence
 
+from benchmarks.common.audio_files import prepared_wav_problem
+
 from .recording import LongformRecording
 
 if TYPE_CHECKING:
@@ -471,6 +473,8 @@ def transcribe_videos(
 
     Raises:
         FileNotFoundError: 音声が無い (``dataset.prepare_command`` で取る)
+        ValueError: 音声が書き起こしに渡す形 (16 kHz・モノラル・16 bit の WAV) でないか、長さが一覧と合わない
+            (``dataset.duration_tolerance_sec`` があるデータだけ確かめる。``dataset.prepare_command`` で作り直す)
         RuntimeError: 書き起こし済みの結果と設定が違う (``force`` でやり直すか、別の ``out_dir`` にする)。
             または、書き起こしに失敗した動画が残った (記録は保存してあり、同じ呼び出しでやり直せる)
     """
@@ -487,6 +491,18 @@ def transcribe_videos(
             f"{len(missing)} audio files are missing in {audio_dir} (first: {missing[0]}). "
             f"Run: {dataset.prepare_command}"
         )
+    # 壊れた音声や別の音声を書き起こして、一覧の長さで RTF を出さない (PR #523 F2)
+    tolerance = dataset.duration_tolerance_sec
+    if tolerance is not None:
+        problems = [
+            (v.audio_id, prepared_wav_problem(audio_dir / f"{v.audio_id}.wav", v.duration_sec, tolerance)) for v in videos
+        ]
+        bad = [(audio_id, problem) for audio_id, problem in problems if problem]
+        if bad:
+            raise ValueError(
+                f"{len(bad)} audio files in {audio_dir} do not match the manifest (first: {bad[0][0]}: {bad[0][1]}). "
+                f"Run: {dataset.prepare_command}"
+            )
     configure_pytorch_runtime()
     args = build_transcribe_args(spec, device=device, language=dataset.language)
     # CLI の _transcribe_file と同じ部品・同じ順序 (segmenter → preprocessor → engine → transcriber)
