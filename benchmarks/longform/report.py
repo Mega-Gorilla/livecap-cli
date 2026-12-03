@@ -126,9 +126,10 @@ def summarize(
             f"{'' if gpu is None else round(gpu)} | {sp['segment_sec_median']:.1f} / {sp['segment_sec_max']:.0f} "
             f"({'VAD' if sp['segment_basis'] == 'vad' else '出力'}) |"
         )
+    heads = "".join(f"「{head}」" for head, _ in extra)
     lines += [
         "",
-        dataset.extra_note
+        (f"{heads}は、{dataset.extra_note}" if extra else "")
         + "GPU は torch が確保した量の最大で、CTranslate2 (whispers2t) や ONNX Runtime の分は数えない。"
         "区間の長さは、全部の動画に VAD の区間ごとの記録 (`vad_segments`) があれば落ちた区間も含めた VAD の区間 (VAD)、"
         "1 本でも無ければ ASR の出力の残った区間 (出力) の長さ。",

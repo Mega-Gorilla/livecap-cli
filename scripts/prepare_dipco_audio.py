@@ -40,7 +40,7 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from benchmarks.common.audio_files import prepared_wav_problem  # noqa: E402
+from benchmarks.common.audio_files import TARGET_RATE, prepared_wav_problem  # noqa: E402
 from benchmarks.common.dipco import (  # noqa: E402
     AUDIO_DIR,
     DATA_DIR,
@@ -55,7 +55,6 @@ DOWNLOAD_URL = "https://zenodo.org/records/8122551/files/DipCo.tgz?download=1"
 #: ``DipCo.tgz`` の大きさと MD5 (Zenodo が公開している値。https://zenodo.org/api/records/8122551 の ``files``)
 ARCHIVE_BYTES = 13_415_522_146
 ARCHIVE_MD5 = "2297eb9334f3b90e02b54b708e501b24"
-RATE = 16000
 _CONTENT_RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+)")
 
 
@@ -65,11 +64,8 @@ def _read_manifest() -> list[dict[str, str]]:
 
 
 def _md5(path: Path) -> str:
-    digest = hashlib.md5(usedforsecurity=False)
     with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 22), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+        return hashlib.file_digest(fh, lambda: hashlib.md5(usedforsecurity=False)).hexdigest()
 
 
 def download(dest: Path, *, url: str = DOWNLOAD_URL, size: int = ARCHIVE_BYTES, md5: str = ARCHIVE_MD5) -> Path:
@@ -154,7 +150,7 @@ def mix(paths: list[Path], dest: Path) -> tuple[float, int]:
     tracks = []
     for path in paths:
         audio, rate = sf.read(path, dtype="int16", always_2d=True)
-        if rate != RATE or audio.shape[1] != 1:
+        if rate != TARGET_RATE or audio.shape[1] != 1:
             raise ValueError(f"{path}: expected 16 kHz mono, got {rate} Hz x {audio.shape[1]}")
         tracks.append(audio[:, 0].astype(np.int32))
     total = np.zeros(max(len(t) for t in tracks), dtype=np.int32)
@@ -162,9 +158,9 @@ def mix(paths: list[Path], dest: Path) -> tuple[float, int]:
         total[: len(t)] += t
     clipped = int(np.count_nonzero((total > 32767) | (total < -32768)))
     tmp = dest.with_suffix(".tmp.wav")
-    sf.write(tmp, np.clip(total, -32768, 32767).astype(np.int16), RATE, subtype="PCM_16")
+    sf.write(tmp, np.clip(total, -32768, 32767).astype(np.int16), TARGET_RATE, subtype="PCM_16")
     tmp.replace(dest)
-    return len(total) / RATE, clipped
+    return len(total) / TARGET_RATE, clipped
 
 
 def extract(archive: Path, rows: list[dict[str, str]], out_dir: Path) -> set[str]:

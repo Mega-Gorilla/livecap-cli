@@ -38,6 +38,7 @@ class LongformDataset:
       その数え方、``speaker_note`` は集計の説明に書く中身
     - ``conditions``: 採点の比べ方 (先頭が主の値)。``condition_note`` は主の値の説明
     - ``extra_columns``: 集計の表で主の値と並べて出す値 (見出し、比べ方の key)。``extra_note`` はその説明
+      (集計では「<見出し>」は、に続ける)
     - ``duration_tolerance_sec``: 用意した音声の長さと一覧の長さの許す差 (秒)。書き起こしの前に、音声が
       16 kHz・モノラル・16 bit の WAV で、長さがこの差の内かを確かめる
       (:func:`~benchmarks.common.audio_files.prepared_wav_problem`)。``None`` なら確かめない (YODAS2 は、一覧の
@@ -91,7 +92,7 @@ _EN_UNSCORED_NOTE = "印は 1 語として扱い、ASR の 1 語が印に当た�
 #: 英語で主の値と並べる値: 印に接する挿入を数えない値 (日本語の外す区間と同じ扱い)
 _EN_EXTRA_COLUMNS = (("印の隣の挿入を数えない", "plain"),)
 _EN_EXTRA_NOTE = (
-    "「印の隣の挿入を数えない」は、書かれていない話し声の印に文の上で接する挿入を、数に上限なく数えない値。"
+    "書かれていない話し声の印に文の上で接する挿入を、数に上限なく数えない値。"
     "印とは別の時刻に出た余分な語も数えないので、少なめに出る。主の値は、印の話し声を ASR が多めに書き起こした分も"
     "数えるので、多めに出る。2 つの差が、印の扱いで値が動きうる幅。"
 )
@@ -113,7 +114,7 @@ DATASETS: dict[str, LongformDataset] = {
             conditions=CONDITIONS,
             condition_note="片方にしか無い口ぐせを数えない、表記だけ違う区間を除く",
             extra_columns=(("そのまま", "plain"), ("数字をそろえる", "digits"), ("読みで比べる", "kana")),
-            extra_note="「そのまま」「数字をそろえる」「読みで比べる」は、表記だけ違う区間も含めた値。",
+            extra_note="表記だけ違う区間も含めた値。",
             duration_tolerance_sec=None,
             loader=lambda split: yodas2.load_videos(split),
         ),

@@ -62,11 +62,8 @@ def _reference_url(file_id: str) -> str:
 def _matches(path: Path, sha256: str, size: int | None = None) -> bool:
     if not path.exists() or (size is not None and path.stat().st_size != size):
         return False
-    digest = hashlib.sha256()
     with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest() == sha256
+        return hashlib.file_digest(fh, "sha256").hexdigest() == sha256
 
 
 def fetch(url: str, dest: Path, sha256: str, size: int | None = None) -> Path:
