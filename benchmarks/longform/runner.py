@@ -317,6 +317,22 @@ def _resume_view(settings: dict[str, Any]) -> dict[str, Any]:
     return view
 
 
+def _run_settings(args, vad, engine_id: str) -> dict[str, Any]:
+    """結果に効く設定 (run.json と :func:`_settings_id` の元)。``vad`` は実際に使った ``VADProcessor`` (無ければ ``None``)。
+
+    ファイルの書き起こしと、実時間で流す ``replay`` の両方が使う。CLI はどちらも同じ preset の VAD を作るので、同じ
+    設定なら同じ識別子になり、replay がファイルでの記録を同じ設定のものか照らせる (#488 段階 3、PR #525 F2)。
+    """
+    return {
+        "args": {k: _json_value(getattr(args, k)) for k in _RECORDED_ARGS},
+        # 実際に使った VAD の設定 (preset の値と、上限や無音の長さを変えたときはその値)
+        "vad_config": None if vad is None else {k: getattr(vad.config, k) for k in vad.config.__slots__},
+        "vad_backend": None if vad is None else vad._backend.name,
+        # engine の書き起こし方の世代 (同じ引数でも、#518 の前後の WhisperS2T の記録を混ぜない)
+        "engine_revision": engine_revision(engine_id),
+    }
+
+
 def _settings_id(settings: dict[str, Any]) -> str:
     """結果に効く設定の識別子。run.json と動画ごとの記録の両方に入れ、違う設定の記録を見分ける。
 
@@ -578,14 +594,7 @@ def transcribe_videos(
     if vad_changes:
         segmenter = _with_vad_config(segmenter, **vad_changes)
     vad = getattr(segmenter, "_vad", None)  # VADFileSegmenter の VADProcessor (テストの偽物には無い)
-    settings = {
-        "args": {k: _json_value(getattr(args, k)) for k in _RECORDED_ARGS},
-        # 実際に使った VAD の設定 (preset の値と、上限や無音の長さを変えたときはその値)
-        "vad_config": None if vad is None else {k: getattr(vad.config, k) for k in vad.config.__slots__},
-        "vad_backend": None if vad is None else vad._backend.name,
-        # engine の書き起こし方の世代 (同じ引数でも、#518 の前後の WhisperS2T の記録を混ぜない)
-        "engine_revision": engine_revision(spec.engine_id),
-    }
+    settings = _run_settings(args, vad, spec.engine_id)
     settings_id = _settings_id(settings)
     if not force:  # 前の結果があれば、設定が同じかを engine を読み込む前に確かめる
         _check_resumable(dest, settings)

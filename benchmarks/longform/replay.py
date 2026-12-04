@@ -8,15 +8,19 @@
 受け取るまで。マイクの取り込みと、画面 (GUI・OBS) に出すまでの遅れは入らない。
 
 **主の値: 参照発話区間の終わり → 確定字幕の出力** (正解に発話ごとの時刻があるデータだけ。今は DiPCo)。
-正解の発話ごとに、最後の語 (正規化して最大 3 語) を含む確定字幕を探し (:func:`match_utterances`)、その字幕が最初に
-出た時刻から、発話の終わりの時刻を引く。字幕の区間が時刻の上で重なっただけでは数えない (重なった発話では、ほかの人の
-言葉だけの字幕も、区間が発話の終わりにかかるため)。照合は流しながら行い、字幕の文は残さない。
+正解の発話ごとに、最後の語 (正規化して最大 3 語) の並びを、時刻の窓の中の確定字幕から探し (:func:`match_utterances`)、
+並びがちょうど 1 回だけ見つかれば、その字幕を受け取った時刻から、発話の終わりの時刻を引く。字幕の区間が時刻の上で
+重なっただけでは数えない (重なった発話では、ほかの人の言葉だけの字幕も、区間が発話の終わりにかかるため)。字幕は
+受け取った時刻と文をメモリに置くだけにし、正規化と照合は流し終えてから行う (評価の処理の時間を字幕の遅れに足さない)。
+字幕の文は記録に残さない。
 
 - 対象から外す発話 (正解だけで決まり、設定によらない): 最後が聞き取れない印 (``ends_unscored``)、最後の語が 2 語に
-  満たない (``too_short``)、前後 10 秒に、同じ語の並びを含むほかの発話がある (``ambiguous_reference``)
-- 対象の結果: 照合できた (``matched``)、音声が尽きてから強制的に出た字幕でだけ見つかった (``matched_at_end``)、語の
-  並びを 2 回以上含む字幕しか無い (``ambiguous_caption``)、見つからない (``missed``)。遅れの P50・P95・最長は照合
-  できたものだけで出し、対象の数・照合できた数・見つからない数と、**対象のうち 1・2・3・5 秒以内に出た割合**を並べる
+  満たない (``too_short``)、最後の語の並びが同じ発話の中に 2 回以上ある、または前後 10 秒のほかの発話にある
+  (``ambiguous_reference``。発話の前半の字幕を、終わりの字幕と取り違えないため)
+- 対象の結果: 照合できた (``matched``)、発話の終わりより前に受け取った字幕でだけ見つかった (``early``。終わりの確定とは
+  数えない)、音声が尽きてから強制的に出た字幕でだけ見つかった (``matched_at_end``)、窓の中に並びが 2 回以上ある
+  (``ambiguous_caption``。同じ字幕の中でも、別の字幕にまたがっても)、見つからない (``missed``)。遅れの P50・P95・最長は
+  照合できたものだけで出し、対象の数・照合できた数・見つからない数と、**対象のうち 1・2・3・5 秒以内に出た割合**を並べる
   (字幕を出せなかった発話の多い設定ほど、照合できたものだけの P95 が速く見えるため)
 - 終わりの前後 1 秒にほかの発話がかかる発話 (重なる発話) は、分けて数える
 - 発話の終わりの時刻は、人が付けた区切り (近くのマイクの時刻)。文などで区切った発話もあり、すべてが話し声の止まった
@@ -25,14 +29,16 @@
 音声のあとに 10 秒の無音を実時間で流す (:data:`TAIL_SILENCE_SEC`)。VAD が最後の区間を閉じ、短い結果の保留 (音声
 5 秒) が明けるため。それでも音声が尽きてから強制的に出た字幕 (``finalize``) は、ふつうの字幕と分けて数える。
 
-診断の値 (全部のデータ): VAD の区間の終わりから、ASR の結果が出るまでと、字幕を受け取るまで (実時間)。同じ設定で
-ファイルで書き起こした記録 (``<out_dir>/<label>/<audio_id>.json``) に区間ごとの処理の時間があれば、その記録からの
-推定 (区間を閉じてから、:func:`.report._asr_waits`) を並べる。処理が音声に追いつかず、録り終えた音声を渡すのが
+診断の値 (全部のデータ): VAD の区間の終わりから、ASR の結果が出るまでと、字幕を受け取るまで (実時間)。ファイルで
+書き起こした記録 (``<out_dir>/<label>/<audio_id>.json``) が、同じ設定 (``settings_id``)・同じ音声 (SHA-256)・同じ環境
+(``timing_env``) の成功した記録で、区間ごとの処理の時間があるときだけ、その記録からの推定 (区間を閉じてから、
+:func:`.report._asr_waits`) を並べる。照らせなければ出さず、理由を出す。処理が音声に追いつかず、録り終えた音声を渡すのが
 遅れた最大の秒数。
 
 出力: ``<out_dir>/<label>/replay/<audio_id>.json`` (時刻と照合の結果) と ``summary.json`` / ``summary.md``。測った
-コード (git の commit)、音声の SHA-256、engine、使った VAD の設定、測った環境 (``timing_env``。ASR を動かした装置を
-含む) を残す。
+コード (git の commit)、音声の SHA-256、engine、結果に効く設定 (ファイルの書き起こしと同じ ``settings_id``。使った VAD の
+設定を含む)、測った環境 (``timing_env``。ASR を動かした装置を含む) を残す。音声ごとに環境・コード・設定のどれかが違えば、
+全体の値は出さず、音声ごとの行だけを出す。
 """
 
 from __future__ import annotations
@@ -60,8 +66,9 @@ from .runner import (
     EngineSpec,
     _audio_sha256,
     _engine_device,
-    _json_value,
     _read_record,
+    _run_settings,
+    _settings_id,
     _versions,
     build_transcribe_args,
 )
@@ -94,13 +101,14 @@ MATCH_AFTER_SEC = 1.0
 #: 終わりの前後 1 秒にほかの発話がかかれば、重なる発話として分けて数える
 OVERLAP_SEC = 1.0
 #: 終わりの前後 10 秒に、最後の語の並びを含むほかの発話があれば、どちらの字幕か決められないので対象から外す
+#: (同じ発話の中に並びが 2 回以上あるときも外す)
 AMBIGUITY_SEC = 10.0
 #: 対象のうち、この秒数以内に字幕が出た割合を並べる
 WITHIN_SEC = (1.0, 2.0, 3.0, 5.0)
 
 #: 対象から外す理由 (正解だけで決まる) と、対象の結果
 EXCLUDED = ("ends_unscored", "too_short", "ambiguous_reference")
-OUTCOMES = ("matched", "matched_at_end", "ambiguous_caption", "missed")
+OUTCOMES = ("matched", "early", "matched_at_end", "ambiguous_caption", "missed")
 
 
 class ClockedFileSource(AudioSource):
@@ -270,19 +278,29 @@ def reference_utterances(video: LongformRecording, language: str) -> list[Refere
     out = []
     for i, (start, end, tokens, tail, excluded) in enumerate(raw):
         overlapped = any(j != i for j in around(end, OVERLAP_SEC))
-        if excluded is None and any(j != i and grams[j][len(tail)][tail] for j in around(end, AMBIGUITY_SEC)):
+        # 同じ発話の前半にも並びがあれば、前半だけの字幕を終わりの字幕と取り違える (PR #525 F1)
+        if excluded is None and (
+            grams[i][len(tail)][tail] > 1
+            or any(j != i and grams[j][len(tail)][tail] for j in around(end, AMBIGUITY_SEC))
+        ):
             excluded = "ambiguous_reference"
         out.append(Reference(start, end, tokens, tail, excluded, overlapped))
     return out
 
 
 def match_utterances(references: Sequence[Reference], captions: Sequence[Caption]) -> list[dict[str, Any]]:
-    """発話ごとに、最後の語を含む確定字幕を探し、結果と遅れ (字幕が出た時刻 − 発話の終わり、秒) を返す。
+    """発話ごとに、最後の語を含む確定字幕を探し、結果と遅れ (字幕を受け取った時刻 − 発話の終わり、秒) を返す。
 
-    字幕の候補は、区間が [終わり − 2 秒, 終わり + 1 秒] にかかるもの。候補のうち、最後の語の並びをちょうど 1 回含む
-    字幕が最初に出た時刻を使う。短い字幕が後ろとまとめられたときは、まとめた字幕が出た時刻になる。音声が尽きてから
-    強制的に出た字幕でしか見つからなければ ``matched_at_end``、並びを 2 回以上含む字幕しか無ければ
-    ``ambiguous_caption`` で、どちらも照合できたとしない。
+    字幕の候補は、区間が [終わり − 2 秒, 終わり + 1 秒] にかかるもの。候補の全部で最後の語の並びがちょうど 1 回だけ
+    見つかったときに、その字幕で照らす。短い字幕が後ろとまとめられたときは、まとめた字幕を受け取った時刻になる。
+
+    - 並びが 2 回以上 (同じ字幕の中でも、別の字幕にまたがっても): ``ambiguous_caption``
+    - 音声が尽きてから強制的に出た字幕: ``matched_at_end``
+    - 発話の終わりより前に受け取った字幕: ``early`` (VAD は無音を待ってから区間を閉じるので、終わりの語を含む確定
+      字幕は終わりより後に出る。前に出たなら、発話の前半の語との取り違えか、人の付けた終わりが遅い。どちらも
+      終わりから確定までの遅れではないので、照合できたとしない)
+
+    ``matched`` のほかは、照合できたとしない (遅れは ``None``)。
     """
     grams = [_ngrams(c.tokens) for c in captions]
     rows = []
@@ -291,21 +309,22 @@ def match_utterances(references: Sequence[Reference], captions: Sequence[Caption
             "start": ref.start, "end": ref.end, "overlapped": ref.overlapped, "status": ref.excluded, "latency_sec": None,
         }
         if ref.excluded is None:
-            counts = [
-                (c, grams[k][len(ref.tail)][ref.tail])
+            hits = [
+                (c, n)
                 for k, c in enumerate(captions)
                 if c.start < ref.end + MATCH_AFTER_SEC and c.end > ref.end - MATCH_BEFORE_SEC
+                and (n := grams[k][len(ref.tail)][ref.tail])
             ]
-            once = [c for c, n in counts if n == 1]
-            timely = [c.shown_at for c in once if not c.at_end]
-            if timely:
-                row["status"], row["latency_sec"] = "matched", min(timely) - ref.end
-            elif once:
-                row["status"] = "matched_at_end"
-            elif any(n > 1 for _, n in counts):
-                row["status"] = "ambiguous_caption"
-            else:
+            if not hits:
                 row["status"] = "missed"
+            elif len(hits) > 1 or hits[0][1] > 1:
+                row["status"] = "ambiguous_caption"
+            elif hits[0][0].at_end:
+                row["status"] = "matched_at_end"
+            elif hits[0][0].shown_at < ref.end:
+                row["status"] = "early"
+            else:
+                row["status"], row["latency_sec"] = "matched", hits[0][0].shown_at - ref.end
         rows.append(row)
     return rows
 
@@ -399,11 +418,14 @@ def replay_videos(
             vad = cli._get_vad_processor(args.language, args.vad, engine=args.engine)
             if vad_changes:
                 vad = VADProcessor(config=replace(vad.config, **vad_changes), backend=vad._backend)
+            # 結果に効く設定。ファイルの書き起こしと同じ識別子で、同じ設定の記録を照らす (PR #525 F2)
+            settings = _run_settings(args, vad, spec.engine_id)
             padded = np.concatenate([audio, np.zeros(int(TAIL_SILENCE_SEC * rate), dtype=np.float32)])
             source = ClockedFileSource(padded, rate, chunk_ms, clock=clock, sleep=sleep)
             coalescer = _RecordingCoalescer(source.elapsed, lambda: not source.is_active)
             timed = _TimedEngine(engine, source.elapsed)
-            captions: list[Caption] = []
+            # (受け取った時刻, 区間の始め, 区間の終わり, 文, 音声が尽きたあとか)。文はメモリに置くだけで残さない
+            received: list[tuple[float, float, float, str, bool]] = []
             logger.info(
                 "[%d/%d] %s: replaying %.0f s (+%.0f s of silence) in real time",
                 n, len(videos), video.audio_id, len(audio) / rate, TAIL_SILENCE_SEC,
@@ -418,11 +440,22 @@ def replay_videos(
                 filter_config=cli._create_filter_config(args),
             ) as transcriber:
                 for result in transcriber.transcribe_sync(source):
-                    # 音声が尽きると source が止まり、そのあとの字幕は finalize が強制的に出したもの
-                    tokens = () if references is None else tuple(normalize_text(result.text, lang=dataset.language).split())
-                    captions.append(Caption(
-                        source.elapsed(), float(result.start_time), float(result.end_time), tokens, not source.is_active
+                    # 受け取った時刻を最初に取り、ここでは何も処理しない。評価の処理 (正規化と照合) の時間を字幕の
+                    # 遅れに足さず、次のチャンクも遅らせない (PR #525 F3)。音声が尽きると source が止まり、そのあとの
+                    # 字幕は finalize が強制的に出したもの
+                    received.append((
+                        source.elapsed(), float(result.start_time), float(result.end_time), result.text,
+                        not source.is_active,
                     ))
+            elapsed = source.elapsed()
+            captions = [
+                Caption(
+                    shown_at, start, end,
+                    () if references is None else tuple(normalize_text(text, lang=dataset.language).split()), at_end,
+                )
+                for shown_at, start, end, text, at_end in received
+            ]
+            del received  # 字幕の文はここまで
             record = {
                 "label": spec.label,
                 "dataset": dataset.name,
@@ -432,12 +465,11 @@ def replay_videos(
                 "tail_silence_sec": TAIL_SILENCE_SEC,
                 "chunk_ms": chunk_ms,
                 "engine_name": engine.get_engine_name(),
-                "args": {k: _json_value(getattr(args, k)) for k in ("engine", "model_size", "language", "device", "vad")},
-                "vad_config": {k: getattr(vad.config, k) for k in vad.config.__slots__},
-                "vad_backend": vad._backend.name,
+                **settings,
+                "settings_id": _settings_id(settings),
                 "code": code,
                 "timing_env": env,
-                "elapsed_sec": round(source.elapsed(), 3),
+                "elapsed_sec": round(elapsed, 3),
                 "max_lag_sec": round(source.max_lag_sec, 3),
                 # (時刻, 区間の始め, 区間の終わり, 音声が尽きたあとか)。時刻は流し始めてからの秒 (= 音声の上の時刻)
                 "asr_done": [_rounded(row) for row in coalescer.pushed],
@@ -487,32 +519,62 @@ def _utterance_summary(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     return summary
 
 
+#: ファイルでの記録からの推定を出さない理由 (``estimate_unavailable``)
+_ESTIMATE_UNAVAILABLE = {
+    "no_file_record": "ファイルで書き起こした記録が無い",
+    "unreadable": "ファイルでの記録が読めない、または項目が足りない",
+    "failed": "ファイルでの書き起こしが失敗している",
+    "other_settings": "設定が違う (または設定の記録が無い)",
+    "other_audio": "音声が違う (または音声の記録が無い)",
+    "other_env": "測った環境が違う (または環境の記録が無い)",
+    "untimed": "区間ごとの処理の時間が無い",
+}
+#: 音声ごとにそろっていなければ全体の値を出さない、測った条件
+_CONDITIONS = ("timing_env", "code", "settings_id")
+
+
+def _file_estimate(file_record: Path, replay_record: dict[str, Any]) -> tuple[list[float] | None, str | None]:
+    """同じ音声をファイルで書き起こした記録からの推定 (区間を閉じてから、秒) と、出さないときの理由。
+
+    同じ設定 (``settings_id``)・同じ音声 (SHA-256)・同じ環境 (``timing_env``) で成功した記録だけを使う。どれかの
+    記録が無い古い記録も、同じ条件とみなさない (PR #525 F2)。
+    """
+    if not file_record.exists():
+        return None, "no_file_record"
+    try:
+        base = _read_record(file_record)  # 採点と同じ検査
+    except (OSError, ValueError):
+        return None, "unreadable"
+    if base["success"] is not True:
+        return None, "failed"
+    for key, reason in (("settings_id", "other_settings"), ("audio_sha256", "other_audio"), ("timing_env", "other_env")):
+        if base.get(key) is None or base.get(key) != replay_record.get(key):
+            return None, reason
+    details = base.get("segment_details")
+    if base.get("vad_segments") is None or details is None or not all("process_sec" in d for d in details):
+        return None, "untimed"
+    return _asr_waits(base)[1], None
+
+
 def summarize_replay(run_dir: Path, videos: Sequence[LongformRecording]) -> dict[str, Any]:
     """``<run_dir>/replay/`` の記録を集計し、``summary.json`` / ``summary.md`` を書く。
 
-    ``run_dir`` は、同じ設定でファイルで書き起こした結果の出力先 (``<out_dir>/<label>``)。そこに同じ音声の記録が
-    あり、全部の区間に処理の時間 (``process_sec``) があれば、その記録からの推定を並べる。動画ごとに測った環境か
-    コードが違えば、``mixed`` に名前を出す (別の環境の値を混ぜて比べない)。
+    ``run_dir`` は、同じ設定でファイルで書き起こした結果の出力先 (``<out_dir>/<label>``)。同じ条件のファイルでの記録が
+    あれば、その記録からの推定を並べる (:func:`_file_estimate`)。音声ごとに測った環境・コード・設定のどれかが違えば、
+    ``mixed`` に名前を出し、全体の値は出さない (音声ごとの値だけ。別の条件の値を混ぜて比べない、PR #525 F2)。
     """
     replay_dir = run_dir / "replay"
     per_video: dict[str, dict[str, Any]] = {}
     rows: list[dict[str, Any]] = []
     totals: dict[str, list[float] | None] = {"asr": [], "shown": [], "estimate": []}
-    envs: set[str] = set()
-    codes: set[str] = set()
+    seen: dict[str, set[str]] = {key: set() for key in _CONDITIONS}
     without_times: list[str] = []
     for video in videos:
         record = json.loads((replay_dir / f"{video.audio_id}.json").read_text(encoding="utf-8"))
         # 音声が尽きたあとに出たものは、ふつうの値に入れない (数だけ出す)
         asr = [t - end for t, _, end, at_end in record["asr_done"] if not at_end]
         shown = [t - end for t, _, end, at_end in record["shown"] if not at_end]
-        estimate: list[float] | None = None
-        file_record = run_dir / f"{video.audio_id}.json"
-        if file_record.exists():
-            base = _read_record(file_record)  # 採点と同じ検査
-            details = base.get("segment_details")
-            if base.get("vad_segments") is not None and details is not None and all("process_sec" in d for d in details):
-                estimate = _asr_waits(base)[1]
+        estimate, unavailable = _file_estimate(run_dir / f"{video.audio_id}.json", record)
         for key, values in (("asr", asr), ("shown", shown), ("estimate", estimate)):
             if values is None:
                 totals[key] = None
@@ -522,31 +584,38 @@ def summarize_replay(run_dir: Path, videos: Sequence[LongformRecording]) -> dict
             without_times.append(video.audio_id)
         else:
             rows.extend(record["utterances"])
-        envs.add(json.dumps(record["timing_env"], sort_keys=True))
-        codes.add(json.dumps(record["code"], sort_keys=True))
+        for key in _CONDITIONS:
+            seen[key].add(json.dumps(record.get(key), sort_keys=True))
         per_video[video.audio_id] = {
             "duration_sec": record["duration_sec"],
             "utterances": None if record["utterances"] is None else _utterance_summary(record["utterances"]),
             "asr_since_segment_end_sec": _end_stats(asr),
             "shown_since_segment_end_sec": _end_stats(shown),
             "estimate_since_segment_end_sec": None if estimate is None else _end_stats(estimate),
+            "estimate_unavailable": unavailable,
             "max_lag_sec": record["max_lag_sec"],
             "engine_calls": len(record["engine_calls"]),
             "finals": len(record["asr_done"]),
             "shown_at_end": sum(1 for *_, at_end in record["shown"] if at_end),
         }
-    summary = {
-        "videos": per_video,
-        "total": {
+    mixed = [key for key in _CONDITIONS if len(seen[key]) > 1]
+    if mixed:
+        total = dict.fromkeys(
+            ("utterances", "asr_since_segment_end_sec", "shown_since_segment_end_sec", "estimate_since_segment_end_sec")
+        )
+    else:
+        total = {
             "utterances": _utterance_summary(rows) if rows else None,
             "asr_since_segment_end_sec": _end_stats(totals["asr"] or []),
             "shown_since_segment_end_sec": _end_stats(totals["shown"] or []),
             "estimate_since_segment_end_sec": None if totals["estimate"] is None else _end_stats(totals["estimate"]),
-        },
+        }
+    summary = {
+        "videos": per_video,
+        "total": total,
         "without_reference_times": without_times,
-        "timing_env": json.loads(next(iter(envs))) if len(envs) == 1 else None,
-        "code": json.loads(next(iter(codes))) if len(codes) == 1 else None,
-        "mixed": [name for name, seen in (("timing_env", envs), ("code", codes)) if len(seen) > 1],
+        **{key: None if key in mixed else json.loads(next(iter(seen[key]))) for key in _CONDITIONS},
+        "mixed": mixed,
     }
     (replay_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
     (replay_dir / "summary.md").write_text(_markdown(run_dir.name, summary), encoding="utf-8")
@@ -563,13 +632,13 @@ def _share(value: float | None) -> str:
 
 def _utterance_rows(name: str, summary: dict[str, Any] | None) -> list[str]:
     if summary is None:
-        return [f"| {name} | — |" + " — |" * 12]
+        return [f"| {name} | — |" + " — |" * (len(OUTCOMES) + 4 + len(WITHIN_SEC))]
     lines = []
     for group, title in (("clear", "重ならない"), ("overlapped", "重なる")):
         g = summary[group]
         latency = g["latency_sec"] or {}
         cells = [
-            str(g["targets"]), str(g["matched"]), str(g["matched_at_end"]), str(g["ambiguous_caption"]), str(g["missed"]),
+            str(g["targets"]), *(str(g[outcome]) for outcome in OUTCOMES),
             *(str(latency.get(k, "—")) for k in ("p50", "p95", "max")),
             *(_share(g["within"][f"{t:g}"]) for t in WITHIN_SEC),
         ]
@@ -579,36 +648,47 @@ def _utterance_rows(name: str, summary: dict[str, Any] | None) -> list[str]:
 
 def _markdown(label: str, summary: dict[str, Any]) -> str:
     total = summary["total"]
+    mixed = summary["mixed"]
     within = " | ".join(f"{t:g} 秒以内" for t in WITHIN_SEC)
-    lines = [
-        f"# 実時間で流した結果: `{label}`",
-        "",
+    lines = [f"# 実時間で流した結果: `{label}`", ""]
+    if mixed:
+        lines += [
+            f"**音声ごとに測った条件が違う ({', '.join(mixed)})。全体の値は出さない。同じ環境・同じコード・同じ設定で"
+            "測り直して比べる。**",
+            "",
+        ]
+    lines += [
         "## 参照発話区間の終わり → 確定字幕の出力 (秒)",
         "",
-        f"| 音声 | 発話 | 対象 | 照合できた | 終わりに出た | 曖昧な字幕 | 見つからない | P50 | P95 | 最長 | {within} |",
-        "|---|---|" + "---:|" * 12,
+        "| 音声 | 発話 | 対象 | 照合できた | 終わりより前 | 終わりに出た | 曖昧な字幕 | 見つからない | P50 | P95 | 最長 | "
+        f"{within} |",
+        "|---|---|" + "---:|" * (len(OUTCOMES) + 4 + len(WITHIN_SEC)),
     ]
     for audio_id, row in summary["videos"].items():
         lines += _utterance_rows(audio_id, row["utterances"])
-    lines += _utterance_rows("**全体**", total["utterances"])
+    if not mixed:
+        lines += _utterance_rows("**全体**", total["utterances"])
     lines.append("")
-    if total["utterances"] is not None:
-        excluded = total["utterances"]["excluded"]
+    utterance_rows = [row["utterances"] for row in summary["videos"].values() if row["utterances"] is not None]
+    if utterance_rows:
+        excluded = {reason: sum(u["excluded"][reason] for u in utterance_rows) for reason in EXCLUDED}
         lines += [
             f"対象から外した発話: 最後が聞き取れない印 {excluded['ends_unscored']}、最後の語が {MIN_TAIL_WORDS} 語に満たない "
-            f"{excluded['too_short']}、前後 {AMBIGUITY_SEC:g} 秒に同じ語の並びを含む発話がある {excluded['ambiguous_reference']}。",
+            f"{excluded['too_short']}、最後の語の並びが同じ発話の中に 2 回以上あるか、前後 {AMBIGUITY_SEC:g} 秒のほかの"
+            f"発話にある {excluded['ambiguous_reference']}。",
             "",
         ]
     if summary["without_reference_times"]:
         lines += [f"正解に発話ごとの時刻が無いので照合しない音声: {', '.join(summary['without_reference_times'])}。", ""]
     lines += [
-        f"正解の発話ごとに、最後の語 (正規化して最大 {TAIL_WORDS} 語) をちょうど 1 回含む確定字幕のうち、区間が発話の"
-        f"終わりの {MATCH_BEFORE_SEC:g} 秒前から {MATCH_AFTER_SEC:g} 秒後にかかるものを探し、最初に受け取った時刻から"
-        "発話の終わりの時刻を引いた。P50・P95・最長は照合できた発話だけの値で、「秒以内」は対象 (照合できなかった発話を"
-        f"含む) に対する割合。「重なる」は、終わりの前後 {OVERLAP_SEC:g} 秒にほかの発話がかかる発話。「終わりに出た」は、"
-        f"音声 ({TAIL_SILENCE_SEC:g} 秒の無音を足したもの) が尽きてから強制的に出た字幕でだけ見つかった発話で、値に入れない。"
-        "発話の終わりは人が付けた区切りで、すべてが話し声の止まった時刻ではない。マイクの取り込みと画面に出すまでの遅れは"
-        "入らない。",
+        f"正解の発話ごとに、最後の語 (正規化して最大 {TAIL_WORDS} 語) の並びを、区間が発話の終わりの "
+        f"{MATCH_BEFORE_SEC:g} 秒前から {MATCH_AFTER_SEC:g} 秒後にかかる確定字幕から探し、ちょうど 1 回だけ見つかった"
+        "ときに、その字幕を受け取った時刻から発話の終わりの時刻を引いた。P50・P95・最長は照合できた発話だけの値で、"
+        "「秒以内」は対象 (照合できなかった発話を含む) に対する割合。「重なる」は、終わりの前後 "
+        f"{OVERLAP_SEC:g} 秒にほかの発話がかかる発話。照合できたとしないもの: 「終わりより前」は発話の終わりより前に"
+        f"受け取った字幕でだけ見つかった発話、「終わりに出た」は音声 ({TAIL_SILENCE_SEC:g} 秒の無音を足したもの) が"
+        "尽きてから強制的に出た字幕でだけ見つかった発話、「曖昧な字幕」は並びが 2 回以上見つかった発話。発話の終わりは"
+        "人が付けた区切りで、すべてが話し声の止まった時刻ではない。マイクの取り込みと画面に出すまでの遅れは入らない。",
         "",
         "## 診断: VAD の区間の終わりから (秒、P50 / P95 / 最長)",
         "",
@@ -622,25 +702,34 @@ def _markdown(label: str, summary: dict[str, Any]) -> str:
             f"{_cell(row['shown_since_segment_end_sec'])} | {_cell(row['estimate_since_segment_end_sec'])} | "
             f"{row['max_lag_sec']} | {row['engine_calls']} | {row['finals']} | {row['shown_at_end']} |"
         )
+    if not mixed:
+        lines.append(
+            f"| **全体** | | {_cell(total['asr_since_segment_end_sec'])} | {_cell(total['shown_since_segment_end_sec'])} | "
+            f"{_cell(total['estimate_since_segment_end_sec'])} | | | | |"
+        )
+    lines.append("")
+    no_estimate = [
+        f"{audio_id} ({_ESTIMATE_UNAVAILABLE[row['estimate_unavailable']]})"
+        for audio_id, row in summary["videos"].items()
+        if row["estimate_unavailable"]
+    ]
+    if no_estimate:
+        lines += [f"ファイルでの推定を出さない音声: {'、'.join(no_estimate)}。", ""]
     lines += [
-        f"| **全体** | | {_cell(total['asr_since_segment_end_sec'])} | {_cell(total['shown_since_segment_end_sec'])} | "
-        f"{_cell(total['estimate_since_segment_end_sec'])} | | | | |",
-        "",
         "実時間の値は、VAD の区間の終わり (前後の余白を含む) から、区間の ASR と filter が終わった時刻・字幕を受け取った"
-        "時刻まで。区間を閉じるまでの無音の待ちと、途中結果の書き起こしにかかった時間を含む。推定は、同じ設定でファイル"
-        "で書き起こした記録の区間ごとの処理の時間から出した値で、どちらも入らない。最大の遅れは、処理が音声に追いつかず、"
-        "録り終えた音声を渡すのが遅れた最大の秒数。ASR を呼んだ回数は、確定と途中結果の両方。",
+        "時刻まで。区間を閉じるまでの無音の待ちと、途中結果の書き起こしにかかった時間を含む。推定は、同じ設定・同じ"
+        "音声・同じ環境でファイルで書き起こした記録の区間ごとの処理の時間から出した値で、どちらも入らない。最大の遅れは、"
+        "処理が音声に追いつかず、録り終えた音声を渡すのが遅れた最大の秒数。ASR を呼んだ回数は、確定と途中結果の両方。",
         "",
     ]
     env, code = summary["timing_env"], summary["code"]
-    if summary["mixed"]:
-        lines.append(f"**動画ごとに違うものがある ({', '.join(summary['mixed'])})。同じ環境・同じコードで測り直して比べる。**")
-    elif env is not None and code is not None:
+    if env is not None and code is not None and summary["settings_id"] is not None:
         device = env.get("device", "unknown")
         lines.append(
             f"測った環境: {env.get('platform', '?')}、装置 {device}"
             + (f" ({env['gpu']})" if device == "cuda" and env.get("gpu") else "")
             + f"。コード: {code['commit'] or '不明'}{' (commit していない変更あり)' if code['dirty'] else ''}"
+            + f"。設定: `{summary['settings_id']}`"
         )
-    lines.append("")
+        lines.append("")
     return "\n".join(lines)
