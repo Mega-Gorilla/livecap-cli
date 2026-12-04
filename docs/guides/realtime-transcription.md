@@ -332,7 +332,7 @@ vad = VADProcessor(config=quiet_config)
 
 #### 中間結果の設定
 
-長い発話中に途中経過を受け取りたい場合：
+長い発話中に途中経過を受け取りたい場合は、`set_callbacks(on_interim=...)` で受け取ります。中間結果は毎回、発話の始めからの音声を書き起こし直すので重く、`on_interim` を登録したときだけ計算します (`transcribe_sync()` / `transcribe_async()` の戻り値には出ません)。間隔は VAD の設定で変えられます：
 
 ```python
 config = VADConfig(

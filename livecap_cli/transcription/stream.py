@@ -22,7 +22,6 @@ from typing import (
     List,
     Optional,
     Protocol,
-    Union,
 )
 
 import numpy as np
@@ -520,10 +519,9 @@ class StreamTranscriber:
         # 文字起こし用スレッドプール
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
 
-        # 結果キュー
-        self._result_queue: queue.Queue[
-            Union[TranscriptionResult, InterimResult]
-        ] = queue.Queue()
+        # 確定結果のキュー (get_result / transcribe_sync が読む)。中間結果は積まない —
+        # interim は on_interim でだけ受け取れる (Issue #360)
+        self._result_queue: queue.Queue[TranscriptionResult] = queue.Queue()
 
         # コールバック
         self._on_result: Optional[Callable[[TranscriptionResult], None]] = None
@@ -614,7 +612,10 @@ class StreamTranscriber:
 
         Args:
             on_result: 確定結果のコールバック
-            on_interim: 中間結果のコールバック
+            on_interim: 中間結果のコールバック。**登録したときだけ**中間結果の ASR を
+                動かす (``feed_audio`` / ``transcribe_sync`` / ``transcribe_async`` の
+                どれでも同じ、Issue #360)。中間結果は毎回、発話の始めからの音声を
+                書き起こし直すので重い。受け取る相手がいなければ計算しない
             on_utterance_settled: 論理 utterance が settle した時点で発火
                 する観測 hook (Issue #332)。``emitted=True`` なら final
                 result が delivery boundary に渡された (callback / queue /
@@ -994,8 +995,9 @@ class StreamTranscriber:
         ブロッキングが発生する。非同期処理が必要な場合は
         transcribe_async() を使用すること。
 
-        結果は get_result() / get_interim() で取得するか、
-        コールバックで受け取る。
+        確定結果は get_result() で取得するか、コールバックで受け取る。
+        中間結果は on_interim (set_callbacks) でだけ受け取れ、登録していなければ
+        中間結果の ASR は動かさない (Issue #360)。
 
         Args:
             audio: 音声データ（float32）
@@ -1018,13 +1020,12 @@ class StreamTranscriber:
             if segment.is_final:
                 # Issue #332: outcome + settled event を helper に集約
                 self._handle_final_segment_callback(segment)
-            else:
-                # 中間結果は coalescer を経由しない
+            elif self._on_interim:
+                # 中間結果は coalescer を経由しない。受け取る相手がいるときだけ
+                # 計算する (Issue #360、transcribe_async と同じ)
                 interim = self._transcribe_interim(segment)
                 if interim:
-                    self._result_queue.put(interim)
-                    if self._on_interim:
-                        self._on_interim(interim)
+                    self._on_interim(interim)
 
         # タイムアウト flush（セグメント処理後に実行し、同一チャンク内の
         # マージ機会を先に消費してから残留 pending をタイムアウト判定する）
@@ -1036,33 +1037,13 @@ class StreamTranscriber:
         """確定結果を取得（ブロッキング）
 
         Args:
-            timeout: タイムアウト（秒）、Noneで即時リターン
+            timeout: 待つ秒数。``None`` なら結果が来るまで待つ
 
         Returns:
-            TranscriptionResult またはNone
+            TranscriptionResult。``timeout`` 内に来なければ None
         """
         try:
-            result = self._result_queue.get(timeout=timeout)
-            if isinstance(result, TranscriptionResult):
-                return result
-            # InterimResultは無視して次を待つ
-            return self.get_result(timeout=0.001) if timeout else None
-        except queue.Empty:
-            return None
-
-    def get_interim(self) -> Optional[InterimResult]:
-        """中間結果を取得（ノンブロッキング）
-
-        Returns:
-            InterimResult またはNone
-        """
-        try:
-            result = self._result_queue.get_nowait()
-            if isinstance(result, InterimResult):
-                return result
-            # TranscriptionResultは戻す
-            self._result_queue.put(result)
-            return None
+            return self._result_queue.get(timeout=timeout)
         except queue.Empty:
             return None
 

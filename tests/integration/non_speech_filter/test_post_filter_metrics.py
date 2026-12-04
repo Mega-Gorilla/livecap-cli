@@ -3,7 +3,7 @@
 codex-review on #312 3rd round Item 3 で要求された 3 件の意味論固定テスト:
 
 1. ``finalize()`` 戻り値だけに final result がある場合、post-filter metric が拾う
-2. queue が ``[InterimResult, TranscriptionResult]`` の順でも final result を拾う
+2. ``feed_audio`` 経路で確定して queue に積まれた final result を拾う
 3. positive speech が filter 後に消えた場合、``post_filter_speech_recall`` が下がる
 
 実 ``StreamTranscriber`` の pipeline は通さず、``evaluate_pipeline`` の
@@ -11,7 +11,8 @@ metric 計算 path だけを単離テストする。これにより以下 2 件�
 再発した時に CI で確実に止まる:
 
 - 1st round (HIGH): ``finalize()`` 戻り値の取り逃がし
-- 2nd round (MED): queue drain が ``InterimResult`` 先頭で停止
+- 2nd round (MED): queue drain が ``InterimResult`` 先頭で停止 (#360 から
+  interim は queue に積まれないので、この形は起きない)
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ import pytest
 
 from benchmarks.non_speech_filter.corpus import CorpusItem
 from benchmarks.non_speech_filter.metrics import evaluate_pipeline
-from livecap_cli.transcription.result import InterimResult, TranscriptionResult
+from livecap_cli.transcription.result import TranscriptionResult
 
 
 # ---- Fake StreamTranscriber / Engine -----------------------------------------
@@ -53,7 +54,7 @@ class _FakeTranscriber:
         engine: _FakeEngine,
         *,
         finalize_results: list[TranscriptionResult] | None = None,
-        queue_items: list[TranscriptionResult | InterimResult] | None = None,
+        queue_items: list[TranscriptionResult] | None = None,
     ) -> None:
         self._engine = engine
         self._finalize_results = list(finalize_results or [])
@@ -90,10 +91,6 @@ def _mk_short_item(label: str = "speech_short") -> CorpusItem:
 
 def _final(text: str) -> TranscriptionResult:
     return TranscriptionResult(text=text, start_time=0.0, end_time=1.0)
-
-
-def _interim(text: str) -> InterimResult:
-    return InterimResult(text=text, accumulated_time=0.5)
 
 
 # ---- Test 1: finalize() 戻り値だけに final がある case --------------------
@@ -135,15 +132,12 @@ def test_post_filter_metric_collects_from_finalize_return_when_queue_empty() -> 
     assert eval_.speech_recall == 1.0
 
 
-# ---- Test 2: queue が [InterimResult, TranscriptionResult] の順 --------------
+# ---- Test 2: queue に積まれた final --------------------------------------
 
 
-def test_post_filter_metric_collects_final_after_interim_in_queue() -> None:
-    """2nd round MED bug の regression test。
-
-    queue が ``[InterimResult, TranscriptionResult]`` の順でも final result を
-    拾えること。旧 ``get_result(timeout=0)`` の drain だと interim を消費
-    した時点で None 返却 → 早期 exit で final を取り逃がす bug。
+def test_post_filter_metric_collects_final_from_queue() -> None:
+    """``feed_audio`` 経路で確定した final は ``finalize()`` ではなく queue に
+    積まれる。それを拾えること。
     """
     item = _mk_positive_item()
 
@@ -153,7 +147,7 @@ def test_post_filter_metric_collects_final_after_interim_in_queue() -> None:
             _FakeTranscriber(
                 eng,
                 finalize_results=[],  # finalize() は何も返さない
-                queue_items=[_interim("partial..."), _final("legit speech")],
+                queue_items=[_final("legit speech")],
             ),
             eng,
         )
@@ -164,9 +158,8 @@ def test_post_filter_metric_collects_final_after_interim_in_queue() -> None:
         measure_hallucination=True,
     )
 
-    # queue 先頭の Interim を skip して TranscriptionResult を拾う
     assert eval_.post_filter_speech_recall == 1.0, (
-        "queue drain が InterimResult で停止する bug が再発している可能性"
+        "queue に積まれた final を取り逃がしている"
     )
 
 
