@@ -38,7 +38,10 @@ from benchmarks.common.audio_files import prepared_wav_problem
 from .recording import LongformRecording
 
 if TYPE_CHECKING:
+    import argparse
+
     from livecap_cli.engines.base_engine import EngineConfidence, TranscriptionPart
+    from livecap_cli.vad import VADProcessor
 
     from .datasets import LongformDataset
 
@@ -144,14 +147,33 @@ class _RecordingEngine:
         return getattr(self._engine, name)
 
 
-def _with_vad_config(segmenter, **changes: int):
-    """CLI と同じ preset の VAD を、``changes`` の値 (``max_speech_ms``・``min_silence_ms``) だけ変えて作り直す。"""
+def _vad_changes(spec: EngineSpec) -> dict[str, int]:
+    """``spec`` が CLI と同じ preset の VAD から変える値 (``max_speech_ms``・``min_silence_ms`` のうち渡したもの)。"""
+    return {
+        key: value
+        for key, value in (("max_speech_ms", spec.max_speech_ms), ("min_silence_ms", spec.min_silence_ms))
+        if value is not None
+    }
+
+
+def _changed_vad(processor: VADProcessor, **changes: int) -> VADProcessor:
+    """CLI と同じ preset の ``VADProcessor`` を、``changes`` の値だけ変えて作り直す (backend はそのまま)。
+
+    ファイルの書き起こし (:func:`_with_vad_config`) と、実時間で流す ``replay`` が同じ作り方をするので、同じ設定なら
+    同じ VAD の設定と ``settings_id`` になる (#488 段階 3)。
+    """
     from dataclasses import replace
 
-    from livecap_cli.vad import VADFileSegmenter, VADProcessor
+    from livecap_cli.vad import VADProcessor
 
-    processor = segmenter._vad  # CLI の _build_file_segmenter が作った VADProcessor
-    return VADFileSegmenter(VADProcessor(config=replace(processor.config, **changes), backend=processor._backend))
+    return VADProcessor(config=replace(processor.config, **changes), backend=processor._backend)
+
+
+def _with_vad_config(segmenter, **changes: int):
+    """CLI と同じ preset の VAD を、``changes`` の値 (``max_speech_ms``・``min_silence_ms``) だけ変えて作り直す。"""
+    from livecap_cli.vad import VADFileSegmenter
+
+    return VADFileSegmenter(_changed_vad(segmenter._vad, **changes))  # _vad は CLI の _build_file_segmenter が作ったもの
 
 
 def build_transcribe_args(spec: EngineSpec, *, device: str = "auto", language: str = "ja"):
@@ -315,6 +337,22 @@ def _resume_view(settings: dict[str, Any]) -> dict[str, Any]:
     view = {k: settings.get(k) for k in _RESUME_KEYS}
     view["engine_revision"] = recorded_engine_revision(settings)
     return view
+
+
+def _run_settings(args: argparse.Namespace, vad: VADProcessor | None, engine_id: str) -> dict[str, Any]:
+    """結果に効く設定 (run.json と :func:`_settings_id` の元)。``vad`` は実際に使った ``VADProcessor`` (無ければ ``None``)。
+
+    ファイルの書き起こしと、実時間で流す ``replay`` の両方が使う。CLI はどちらも同じ preset の VAD を作るので、同じ
+    設定なら同じ識別子になり、replay がファイルでの記録を同じ設定のものか照らせる (#488 段階 3、PR #525 F2)。
+    """
+    return {
+        "args": {k: _json_value(getattr(args, k)) for k in _RECORDED_ARGS},
+        # 実際に使った VAD の設定 (preset の値と、上限や無音の長さを変えたときはその値)
+        "vad_config": None if vad is None else {k: getattr(vad.config, k) for k in vad.config.__slots__},
+        "vad_backend": None if vad is None else vad._backend.name,
+        # engine の書き起こし方の世代 (同じ引数でも、#518 の前後の WhisperS2T の記録を混ぜない)
+        "engine_revision": engine_revision(engine_id),
+    }
 
 
 def _settings_id(settings: dict[str, Any]) -> str:
@@ -570,22 +608,11 @@ def transcribe_videos(
     args = build_transcribe_args(spec, device=device, language=dataset.language)
     # CLI の _transcribe_file と同じ部品・同じ順序 (segmenter → preprocessor → engine → transcriber)
     segmenter = cli._build_file_segmenter(args)
-    vad_changes = {
-        key: value
-        for key, value in (("max_speech_ms", spec.max_speech_ms), ("min_silence_ms", spec.min_silence_ms))
-        if value is not None
-    }
+    vad_changes = _vad_changes(spec)
     if vad_changes:
         segmenter = _with_vad_config(segmenter, **vad_changes)
     vad = getattr(segmenter, "_vad", None)  # VADFileSegmenter の VADProcessor (テストの偽物には無い)
-    settings = {
-        "args": {k: _json_value(getattr(args, k)) for k in _RECORDED_ARGS},
-        # 実際に使った VAD の設定 (preset の値と、上限や無音の長さを変えたときはその値)
-        "vad_config": None if vad is None else {k: getattr(vad.config, k) for k in vad.config.__slots__},
-        "vad_backend": None if vad is None else vad._backend.name,
-        # engine の書き起こし方の世代 (同じ引数でも、#518 の前後の WhisperS2T の記録を混ぜない)
-        "engine_revision": engine_revision(spec.engine_id),
-    }
+    settings = _run_settings(args, vad, spec.engine_id)
     settings_id = _settings_id(settings)
     if not force:  # 前の結果があれば、設定が同じかを engine を読み込む前に確かめる
         _check_resumable(dest, settings)
