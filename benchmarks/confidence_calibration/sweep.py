@@ -183,7 +183,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         required=True,
         help=(
             "engine ID from livecap_cli/engines/metadata.py:_ENGINES "
-            "(reazonspeech, qwen3asr, parakeet, parakeet_ja, canary, voxtral, whispers2t)"
+            "(reazonspeech, parakeet, parakeet_ja, canary, voxtral, whispers2t, qwen3asr, qwen3asr_large)"
         ),
     )
     parser.add_argument(
@@ -200,7 +200,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             "Corpus directory (manifest.jsonl + audio files). "
             "Default: $LIVECAP_CALIBRATION_CORPUS_DIR、 未 set なら OS 標準 data "
             "dir (`user_data_dir('LiveCap', 'PineLab') / calibration_corpus`)。 "
-            "Windows: %LOCALAPPDATA%\\PineLab\\LiveCap\\calibration_corpus、 "
+            # argparse は help を % 書式で展開するので、% は %% と書く
+            "Windows: %%LOCALAPPDATA%%\\PineLab\\LiveCap\\calibration_corpus、 "
             "Linux: ~/.local/share/LiveCap/calibration_corpus (appauthor は "
             "appdirs 仕様上 Windows 専用)"
         ),
