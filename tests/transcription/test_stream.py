@@ -1,8 +1,10 @@
 """Unit tests for StreamTranscriber."""
 
 import asyncio
+import threading
 
 import numpy as np
+import pytest
 
 from livecap_cli.engines.base_engine import EngineConfidence, TranscriptionResult as EngineTranscriptionResult
 from livecap_cli.transcription import (
@@ -41,6 +43,21 @@ class MockEngine:
 
     def get_required_sample_rate(self) -> int:
         return self._sample_rate
+
+
+class _BlockingInterimEngine(MockEngine):
+    """最初の呼び出し (中間結果の ASR) で ``release`` まで止まる。止まったら ``interim_started`` を立てる。"""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.interim_started = threading.Event()
+        self.release = threading.Event()
+
+    def transcribe(self, audio: np.ndarray, sample_rate: int) -> EngineTranscriptionResult:
+        if self.call_count == 0:
+            self.interim_started.set()
+            assert self.release.wait(5), "テストが release しない"
+        return super().transcribe(audio, sample_rate)
 
 
 class MockVADProcessor:
@@ -236,6 +253,65 @@ class TestStreamTranscriberFeedAudio:
 
         assert [r.text for r in results] == ["こんにちは"]
         assert engine.call_count == 1
+
+    @pytest.mark.parametrize("mode", ["sync", "async"])
+    def test_on_interim_removed_during_asr_drops_the_interim_and_keeps_streaming(self, mode):
+        """中間結果の ASR の間に別スレッドから ``on_interim`` を外しても止まらない (#360、PR #526 F1)。
+
+        ASR の前に購読を見てから、結果を渡す直前に見直す。外されていれば計算した中間結果は
+        捨てる (``None`` を呼んで ``TypeError`` で反復が止まらない)。次の確定結果は届く。
+        """
+        engine = _BlockingInterimEngine(return_text="こんにちは")
+        interim = VADSegment(audio=np.full(1600, 0.1, dtype=np.float32), start_time=0.0, end_time=0.5, is_final=False)
+        final = VADSegment(audio=np.full(1600, 0.1, dtype=np.float32), start_time=0.0, end_time=1.0, is_final=True)
+        transcriber = StreamTranscriber(engine=engine, vad_processor=MockVADProcessor(segments=[interim, final]))
+        interims = []
+        transcriber.set_callbacks(on_interim=interims.append)
+        source = MockAudioSource(chunks=[np.zeros(512, dtype=np.float32)] * 2)
+        results, errors = [], []
+
+        def stream():
+            try:
+                if mode == "sync":
+                    results.extend(transcriber.transcribe_sync(source))
+                else:
+
+                    async def collect():
+                        return [r async for r in transcriber.transcribe_async(source)]
+
+                    results.extend(asyncio.run(collect()))
+            except BaseException as exc:  # noqa: BLE001 - 本体のスレッドで確かめる
+                errors.append(exc)
+
+        worker = threading.Thread(target=stream)
+        worker.start()
+        assert engine.interim_started.wait(5), "中間結果の ASR が始まらない"
+        transcriber.set_callbacks(on_interim=None)  # ASR の途中で購読をやめる
+        engine.release.set()
+        worker.join(5)
+
+        assert not worker.is_alive()
+        assert errors == []
+        assert interims == [], "外した callback には渡さない"
+        assert [r.text for r in results] == ["こんにちは"], "次の確定結果は届く"
+        assert engine.call_count == 2, "購読していた間に始めた中間結果の ASR と、確定の ASR"
+
+    def test_on_interim_replaced_during_asr_goes_to_the_new_callback(self):
+        """ASR の間に ``on_interim`` を替えたら、渡す直前の callback (新しい方) が受け取る。"""
+        engine = _BlockingInterimEngine(return_text="途中")
+        segment = VADSegment(audio=np.full(1600, 0.1, dtype=np.float32), start_time=0.0, end_time=0.5, is_final=False)
+        transcriber = StreamTranscriber(engine=engine, vad_processor=MockVADProcessor(segments=[segment]))
+        old, new = [], []
+        transcriber.set_callbacks(on_interim=old.append)
+
+        worker = threading.Thread(target=transcriber.feed_audio, args=(np.zeros(512, dtype=np.float32),))
+        worker.start()
+        assert engine.interim_started.wait(5)
+        transcriber.set_callbacks(on_interim=new.append)
+        engine.release.set()
+        worker.join(5)
+
+        assert old == [] and [i.text for i in new] == ["途中"]
 
     def test_feed_audio_empty_segment(self):
         """空セグメントの処理"""

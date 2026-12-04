@@ -1020,12 +1020,8 @@ class StreamTranscriber:
             if segment.is_final:
                 # Issue #332: outcome + settled event を helper に集約
                 self._handle_final_segment_callback(segment)
-            elif self._on_interim:
-                # 中間結果は coalescer を経由しない。受け取る相手がいるときだけ
-                # 計算する (Issue #360、transcribe_async と同じ)
-                interim = self._transcribe_interim(segment)
-                if interim:
-                    self._on_interim(interim)
+            else:
+                self._deliver_interim(segment)
 
         # タイムアウト flush（セグメント処理後に実行し、同一チャンク内の
         # マージ機会を先に消費してから残留 pending をタイムアウト判定する）
@@ -1482,6 +1478,21 @@ class StreamTranscriber:
                 message=_sanitized_message(e),
             )
 
+    def _deliver_interim(self, segment: VADSegment) -> None:
+        """中間結果を、受け取る相手 (``on_interim``) がいるときだけ計算して渡す (Issue #360)。
+
+        ``feed_audio`` (sync) と ``transcribe_async`` の両方から呼ぶ。中間結果は coalescer を
+        経由しない。``on_interim`` は ASR の前と、渡す直前の 2 回見る: ASR の間に別スレッドから
+        ``set_callbacks(on_interim=None)`` で外されたら、計算した中間結果は渡さずに捨てる
+        (外された callback を呼ばない、``None`` を呼んで止まらない)。
+        """
+        if self._on_interim is None:
+            return
+        interim = self._transcribe_interim(segment)
+        callback = self._on_interim  # ASR の間に外された / 替えられたかを、渡す直前に見る
+        if interim and callback is not None:
+            callback(interim)
+
     def _transcribe_interim(self, segment: VADSegment) -> Optional[InterimResult]:
         """中間結果の文字起こし
 
@@ -1718,10 +1729,8 @@ class StreamTranscriber:
                     # Issue #332: outcome + settled event を helper に集約
                     async for merged in self._handle_final_segment_async(segment):
                         yield merged
-                elif self._on_interim:
-                    interim = self._transcribe_interim(segment)
-                    if interim:
-                        self._on_interim(interim)
+                else:
+                    self._deliver_interim(segment)
 
             # タイムアウト flush（セグメント処理後）
             async for flushed in self._flush_coalescer_async(

@@ -3,8 +3,10 @@
 **CLI の ``livecap-cli transcribe --realtime --mic <id>`` と同じ部品で流す。** マイクの代わりに、音声ファイルを
 時計に合わせて 100 ms ずつ渡す (:class:`ClockedFileSource`)。処理が音声より遅れたときは、マイクの待ち行列と
 同じく、溜まった分をすぐ渡す。部品 (``StreamTranscriber``、preset の VAD、EnergyGate、confidence filter、短い結果の
-結合) と引数の既定値は CLI と同じ (:func:`.runner.build_transcribe_args`)。途中結果 (2 秒を超えた区間を書き起こし
-直す) も CLI と同じく作る (CLI の realtime は表示しないが、GPU の時間は使う)。測れるのは、確定した字幕を呼び出し側が
+結合) と引数の既定値は CLI と同じ (:func:`.runner.build_transcribe_args`)。途中結果は作らない: CLI の realtime は
+途中結果を受け取らない (``on_interim`` を登録しない) ので、#360 から途中結果の ASR は動かない。ASR は確定の区間の分
+だけで、**途中結果を出す使い方 (GUI など ``on_interim`` を登録する) の負荷は測らない**。#360 より前のコード (#525) で
+流した記録は途中結果の ASR を含むので、記録の ``code`` が違うものとは比べない。測れるのは、確定した字幕を呼び出し側が
 受け取るまで。マイクの取り込みと、画面 (GUI・OBS) に出すまでの遅れは入らない。
 
 **主の値: 参照発話区間の終わり → 確定字幕の出力** (正解に発話ごとの時刻があるデータだけ。今は DiPCo)。
@@ -210,7 +212,10 @@ class _RecordingCoalescer(ResultCoalescer):
 
 
 class _TimedEngine:
-    """engine の ``transcribe`` の始めと終わりの時刻と、渡された音声の長さを残す (確定と途中結果の両方)。"""
+    """engine の ``transcribe`` の始めと終わりの時刻と、渡された音声の長さを残す。
+
+    CLI と同じく ``on_interim`` を登録しないので、呼ばれるのは確定の区間の ASR だけ (#360)。
+    """
 
     def __init__(self, engine: BaseEngine, clock: Callable[[], float]) -> None:
         self._engine = engine
@@ -486,7 +491,7 @@ def replay_videos(
                 # (時刻, 区間の始め, 区間の終わり, 音声が尽きたあとか)。時刻は流し始めてからの秒 (= 音声の上の時刻)
                 "asr_done": [_rounded(row) for row in coalescer.pushed],
                 "shown": [_rounded((c.shown_at, c.start, c.end, c.at_end)) for c in captions],
-                # (始めの時刻, 終わりの時刻, 渡した音声の秒)。確定と途中結果の両方
+                # (始めの時刻, 終わりの時刻, 渡した音声の秒)。確定の区間の ASR だけ (途中結果の ASR は動かない、#360)
                 "engine_calls": [_rounded(row) for row in timed.calls],
                 # 発話ごとの照合の結果 (文は残さない)。正解に発話ごとの時刻が無いデータでは None
                 "utterances": None if references is None else [
@@ -730,9 +735,10 @@ def _markdown(label: str, summary: dict[str, Any]) -> str:
         lines += [f"ファイルでの推定を出さない音声: {'、'.join(no_estimate)}。", ""]
     lines += [
         "実時間の値は、VAD の区間の終わり (前後の余白を含む) から、区間の ASR と filter が終わった時刻・字幕を受け取った"
-        "時刻まで。区間を閉じるまでの無音の待ちと、途中結果の書き起こしにかかった時間を含む。推定は、同じ設定・同じ"
-        "音声・同じ環境でファイルで書き起こした記録の区間ごとの処理の時間から出した値で、どちらも入らない。最大の遅れは、"
-        "処理が音声に追いつかず、録り終えた音声を渡すのが遅れた最大の秒数。ASR を呼んだ回数は、確定と途中結果の両方。",
+        "時刻まで。区間を閉じるまでの無音の待ちを含む。推定は、同じ設定・同じ音声・同じ環境でファイルで書き起こした"
+        "記録の区間ごとの処理の時間から出した値で、それは入らない。最大の遅れは、処理が音声に追いつかず、録り終えた"
+        "音声を渡すのが遅れた最大の秒数。CLI の realtime と同じく途中結果を受け取らないので、途中結果の ASR は動かさない"
+        "(#360)。ASR を呼んだ回数は確定の区間の分だけで、途中結果を出す使い方 (GUI など) の負荷は入らない。",
         "",
     ]
     env, code = summary["timing_env"], summary["code"]
