@@ -840,7 +840,6 @@ class StreamTranscriber:
     # 低レベル API
     def feed_audio(self, audio: np.ndarray, sample_rate: int = 16000) -> None: ...
     def get_result(self, timeout: Optional[float] = None) -> Optional[TranscriptionResult]: ...
-    def get_interim(self) -> Optional[InterimResult]: ...
 
     # コールバック API
     def set_callbacks(
@@ -863,8 +862,7 @@ class StreamTranscriber:
 |---------|------|
 | `feed_audio()` | 音声チャンクを入力。VADでセグメント検出時は文字起こし実行のためブロッキング |
 | `get_result()` | 確定結果を取得（ブロッキング） |
-| `get_interim()` | 中間結果を取得（ノンブロッキング） |
-| `set_callbacks()` | 結果受信時のコールバックを設定 |
+| `set_callbacks()` | 結果受信時のコールバックを設定。途中結果は `on_interim` でだけ受け取れ、登録したときだけ途中結果の ASR を動かす |
 | `transcribe_sync()` | AudioSource から同期的に文字起こし |
 | `transcribe_async()` | AudioSource から非同期的に文字起こし |
 | `finalize()` | 残っているセグメントを処理して結果リストを返す |

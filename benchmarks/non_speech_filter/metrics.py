@@ -14,8 +14,6 @@ from typing import Any, Callable, Iterable
 
 import numpy as np
 
-from livecap_cli.transcription.result import TranscriptionResult as _StreamTranscriptionResult
-
 from .corpus import CorpusItem
 
 
@@ -117,9 +115,8 @@ def _collect_post_filter_texts(
        final result。``_result_queue`` には put されず caller に返却される
        (``stream.py:460-486``)。
     2. ``_result_queue`` — ``feed_audio`` 経路で確定して ``_emit_result``
-       経由で put された final result。``InterimResult`` も同 queue に
-       混在 (``stream.py:413``) するが、interim は subtitle stream に
-       finalize されないので post-filter metric には含めない。
+       経由で put された final result。途中結果 (``InterimResult``) は
+       queue に積まれない (``on_interim`` でだけ受け取れる、#360)。
 
     両者を合算した結果が「user の字幕に届く text」と等価。filter が drop した
     segment は stream.py 側で ``return None`` され、ここでは観測されない。
@@ -140,11 +137,9 @@ def _collect_post_filter_texts(
                 queued = result_queue.get_nowait()
             except _queue_mod.Empty:
                 break
-            if isinstance(queued, _StreamTranscriptionResult):
-                text_attr = getattr(queued, "text", None)
-                if isinstance(text_attr, str):
-                    texts.append(text_attr)
-            # InterimResult / その他は意図的に無視
+            text_attr = getattr(queued, "text", None)
+            if isinstance(text_attr, str):
+                texts.append(text_attr)
     return texts
 
 
