@@ -292,7 +292,9 @@ def test_replay_measures_from_the_end_of_each_reference_utterance(tmp_path: Path
     settings = {k: record[k] for k in ("args", "vad_config", "vad_backend", "engine_revision")}
     assert record["settings_id"] == _settings_id(settings)
     # 測ったコード・音声・engine・環境 (ASR を動かした装置を含む) を残す
-    assert record["code"]["commit"] and len(record["audio_sha256"]) == 64 and record["engine_name"] == "scripted"
+    # (commit は、git の動かない環境では None。テストは環境によらず、測ったときと同じ値が残ることを見る)
+    assert record["code"] == replay._code_version() and set(record["code"]) == {"commit", "dirty"}
+    assert len(record["audio_sha256"]) == 64 and record["engine_name"] == "scripted"
     assert record["timing_env"]["device"] == "cpu" and "platform" in record["timing_env"]
     assert record["tail_silence_sec"] == replay.TAIL_SILENCE_SEC and realtime_parts.engine.cleaned
     # 1 語の "yes" は保留され、次の字幕とまとめて出る (字幕は 2 つ)。どれも音声が尽きる前に出た
