@@ -106,6 +106,57 @@ def sharded_safetensors(shards: dict, *, index_name: str = "model.safetensors.in
     return {index_name: index.encode("utf-8"), **shards}
 
 
+def safetensors_bytes(tensors: dict) -> bytes:
+    """本物の safetensors ファイルの byte 列。``tensors`` は ``{name: (dtype, shape, data bytes)}``。
+
+    data は ``tensors`` の順に詰め、header は 8 byte 境界まで空白で埋める (safetensors の仕様)。
+    """
+    import struct
+
+    header: dict = {"__metadata__": {"format": "pt"}}
+    offset = 0
+    for name, (dtype, shape, data) in tensors.items():
+        header[name] = {"dtype": dtype, "shape": list(shape), "data_offsets": [offset, offset + len(data)]}
+        offset += len(data)
+    encoded = json.dumps(header).encode("utf-8")
+    encoded += b" " * (-len(encoded) % 8)
+    return struct.pack("<Q", len(encoded)) + encoded + b"".join(data for _, _, data in tensors.values())
+
+
+#: 非 ``-hf`` の Qwen3-ASR の config (``thinker_config`` を持つ、#471)
+NON_HF_QWEN3ASR_CONFIG = b'{"model_type": "qwen3_asr", "thinker_config": {"text_config": {"tie_word_embeddings": true}}}'
+
+
+def non_hf_qwen3asr_files(*, lm_head: bytes | None = None) -> dict:
+    """非 ``-hf`` の Qwen3-ASR の正本 (0.3.0) の最小の形。重みは F32 の小さな tensor。
+
+    ``lm_head`` を渡すと出力層をその byte 列にする (既定は埋め込みと同じ = 共有)。
+    """
+    embed = struct_floats(1.0, 2.0, 3.0, 4.0)
+    weights = {
+        "thinker.audio_tower.conv2d1.weight": ("F32", (2,), struct_floats(0.5, -0.5)),
+        "thinker.audio_tower.layers.0.fc1.bias": ("F32", (1,), struct_floats(0.25)),
+        "thinker.audio_tower.proj1.weight": ("F32", (2,), struct_floats(1.5, 2.5)),
+        "thinker.audio_tower.proj2.bias": ("F32", (1,), struct_floats(3.5)),
+        "thinker.model.embed_tokens.weight": ("F32", (2, 2), embed),
+        "thinker.lm_head.weight": ("F32", (2, 2), embed if lm_head is None else lm_head),
+        "thinker.model.layers.0.self_attn.q_proj.weight": ("F32", (1,), struct_floats(7.0)),
+        "thinker.model.norm.weight": ("F32", (1,), struct_floats(9.0)),
+    }
+    return {
+        "config.json": NON_HF_QWEN3ASR_CONFIG,
+        "model.safetensors": safetensors_bytes(weights),
+        "tokenizer_config.json": b"{}",
+        "preprocessor_config.json": b"{}",
+    }
+
+
+def struct_floats(*values: float) -> bytes:
+    import struct
+
+    return struct.pack(f"<{len(values)}f", *values)
+
+
 def write_repo_dir(destination: Path, files: dict, *, repo_id: str, variant: str | None = None, with_manifest: bool = True) -> Path:
     """正本の flattened dir を直接作る (cache hit / 破損の前提を作るための helper)。"""
     destination.mkdir(parents=True, exist_ok=True)

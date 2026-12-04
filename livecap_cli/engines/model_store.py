@@ -111,7 +111,7 @@ class Manifest:
     revision: Optional[str] = None
     commit_sha: Optional[str] = None
     variant: Optional[str] = None
-    source: str = "download"  # "download" | "adopted" | "migrated"
+    source: str = "download"  # "download" | "adopted" | "migrated" | "converted" (#471)
     schema_version: int = SCHEMA_VERSION
 
     def to_json(self) -> str:

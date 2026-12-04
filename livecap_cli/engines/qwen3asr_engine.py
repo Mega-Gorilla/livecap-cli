@@ -27,6 +27,7 @@ import numpy as np
 from .base_engine import BaseEngine, EngineConfidence, TranscriptionResult
 from .generation_limit import ChosenTokenLogprobs, max_new_tokens_for, stop_token_ids, stopped_at_token_limit
 from .model_memory_cache import ModelMemoryCache
+from .qwen3asr_checkpoint import CONFIG_FILES, convert_checkpoint, is_non_hf_checkpoint, non_hf_repo_id
 from .repo_dir_engine import RepoDirModelMixin, RepoDirSpec
 from .qwen3asr_languages import QWEN_ASR_LANGUAGE_NAMES as _QWEN_ASR_LANGUAGE_NAMES
 
@@ -407,6 +408,72 @@ class Qwen3ASREngine(RepoDirModelMixin, BaseEngine):
             required=self.REQUIRED_FILES,
             ignore_patterns=self.IGNORE_PATTERNS,
         )
+
+    def _reconcile_legacy_layouts(self, model_path: Path) -> None:
+        """旧配置の取り込み (:class:`RepoDirModelMixin`) のあと、非 ``-hf`` の正本を ``-hf`` の正本へ
+        変換する (#471)。重みは再ダウンロードせず、``-hf`` の repo から小さいファイル (config など、
+        :data:`~livecap_cli.engines.qwen3asr_checkpoint.CONFIG_FILES`) だけを取る。
+
+        変換の元 (:func:`~livecap_cli.engines.legacy_model_layouts.find_legacy_dirs` の順): 0.2.0 の
+        ``<cache_root>/huggingface/hub`` の snapshot、0.3.0 の正本 ``<models_root>/Qwen--Qwen3-ASR-*/``、
+        engine subdir ``<models_root>/qwen3asr/``、0.1.0 の既定 HF cache (root の外。消さない)。
+        変換できたら root の中の元を全部消す。``-hf`` の正本が既にあれば、元を消すだけ。
+        """
+        super()._reconcile_legacy_layouts(model_path)
+        source_repo = non_hf_repo_id(self.model_name)
+        if source_repo is None:
+            return  # Qwen3-ASR の -hf repo ではない (利用者が model_name を変えた)
+
+        import shutil
+
+        from .hf_cache import fetch_repo_dir
+        from .legacy_model_layouts import convert_legacy_dir
+
+        manager = self.model_manager
+        staging_root = manager.get_temp_dir("downloads")
+        # 小さいファイルの置き場。正本の download の staging (``<staging_root>/<正本の名前>/``) と
+        # 名前を分ける (fetch_repo_dir の staging は ``<staging_root>/<destination の名前>/``)
+        config_dir = staging_root / "qwen3asr-hf-config" / f"{Path(model_path).name}.config"
+        fetch_error: list[BaseException] = []
+
+        def convert(source: Path, payload: Path) -> None:
+            if fetch_error:
+                raise fetch_error[0]  # 取れなかったら、次の候補で取り直さない
+            try:
+                fetch_repo_dir(
+                    self.model_name,
+                    hub_root=manager.get_huggingface_cache_dir(),
+                    staging_root=staging_root,
+                    destination=config_dir,
+                    allow_patterns=CONFIG_FILES,
+                    required=CONFIG_FILES,
+                )
+            except Exception as exc:  # noqa: BLE001 - convert_legacy_dir が warning にして download へ進む
+                fetch_error.append(exc)
+                raise
+            convert_checkpoint(source, payload, config_dir=config_dir)
+
+        try:
+            convert_legacy_dir(
+                model_path,
+                repo_id=self.model_name,
+                source_repo_id=source_repo,
+                models_root=manager.models_root,
+                cache_root=manager.cache_root,
+                staging_root=staging_root,
+                required=self.REQUIRED_FILES,
+                accepts=is_non_hf_checkpoint,
+                convert=convert,
+                engine_subdirs=("qwen3asr",),
+                legacy_names=(source_repo.replace("/", "--"),),
+            )
+        finally:
+            # 自分の分だけ消す (0.6B と 1.7B を同時にロードしても互いの置き場を消さない)
+            shutil.rmtree(config_dir, ignore_errors=True)
+            try:
+                config_dir.parent.rmdir()
+            except OSError:
+                pass  # 無い、または別のロードが使っている
 
     def _load_model_from_path(self, model_path: Path) -> Qwen3ASRBundle:
         """Step 4: モデルファイルからロード（70-90%）"""
