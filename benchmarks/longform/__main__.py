@@ -22,6 +22,10 @@
     python -m benchmarks.longform transcribe --split dev --engine qwen3asr --engine-min-rms off
     python -m benchmarks.longform transcribe --split dev --engine qwen3asr --vad silero --engine-min-rms off
 
+    # 実験: VAD の区間の上限と、区間を閉じるまでの無音の長さを変える ('<engine>-max15000ms-sil1000ms')
+    python -m benchmarks.longform transcribe --dataset earnings22 --split dev --engine qwen3asr_large \\
+        --max-speech-ms 15000 --min-silence-ms 1000
+
     # EnergyGate を外した記録から、EnergyGate と filter の閾値を変えた結果を計算する (drops.json / drops.md。YODAS2 だけ)
     python -m benchmarks.longform drops --split dev --verify-dir <既定で書き起こした出力先> \\
         --reference-label whispers2t-large-v3-gateoff
@@ -78,6 +82,11 @@ def main(argv: list[str] | None = None) -> int:
         help="VAD の区間の長さの上限 (ミリ秒、実験用)。既定は CLI と同じ preset の値。結果は '<engine>-max<N>ms' に分けて保存する",
     )
     t.add_argument(
+        "--min-silence-ms", type=int, default=None,
+        help="VAD が区間を閉じるまでの無音の長さ (ミリ秒、実験用)。既定は CLI と同じ preset の値。"
+        "結果は '<engine>-sil<N>ms' に分けて保存する",
+    )
+    t.add_argument(
         "--vad", choices=VAD_BACKENDS, default=None,
         help="VAD の backend (実験用、CLI の --vad と同じ)。その backend の、その engine 用の preset を使う。"
         "既定は CLI と同じ auto。結果は '<engine>-vad<backend>' に分けて保存する",
@@ -123,6 +132,7 @@ def main(argv: list[str] | None = None) -> int:
 
         spec = EngineSpec.parse(
             args.engine, max_speech_ms=args.max_speech_ms, vad=args.vad, engine_min_rms=args.engine_min_rms,
+            min_silence_ms=args.min_silence_ms,
         )
         dest = transcribe_videos(
             spec, videos, dataset=dataset, audio_dir=args.audio_dir or dataset.audio_dir, out_dir=out_dir,

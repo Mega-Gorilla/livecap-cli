@@ -7,7 +7,7 @@ EnergyGate の閾値、confidence filter) は :func:`livecap_cli.cli.build_parse
 
 処理の順序は CLI と同じ: VAD で区切る (1 秒ずつ流す) → EnergyGate → 認識 → confidence filter。
 
-出力: ``<out_dir>/<label>/<audio_id>.json`` (区間ごとの文と時刻、処理時間、drop の内訳、VAD の区間ごとの
+出力: ``<out_dir>/<label>/<audio_id>.json`` (区間ごとの文と時刻、処理時間と測った環境、drop の内訳、VAD の区間ごとの
 結果、どの設定・どの音声の結果か) と ``<out_dir>/<label>/run.json`` (その出力先で最後に始めた設定と、
 動画ごとに正とする音声の SHA-256)。VAD の区間ごとには、EnergyGate が見る音量と、ASR の生の出力 (confidence
 filter にかける前の文と confidence の値) も残す (``segment_details``)。EnergyGate や filter の閾値を変えたときの
@@ -68,9 +68,11 @@ VAD_BACKENDS = ("silero", "tenvad", "webrtc")
 class EngineSpec:
     """測る ASR。``model_size`` は ``whispers2t`` だけが使う (CLI の ``--model-size``)。
 
-    次の 3 つは実験用で、``None`` なら CLI の既定と同じ。変えたものは ``label`` に付き、結果を分けて保存する。
+    次の 4 つは実験用で、``None`` なら CLI の既定と同じ。変えたものは ``label`` に付き、結果を分けて保存する。
 
     - ``max_speech_ms``: VAD の区間の長さの上限 (CLI には無い)。``None`` なら preset の値
+    - ``min_silence_ms``: VAD が区間を閉じるまでの無音の長さ (CLI には無い)。``None`` なら preset の値。
+      長くすると、短い間で区間が切れず、まとまる (#488 段階 3)
     - ``vad``: VAD の backend (CLI の ``--vad``)。``None`` なら ``auto`` (言語と engine で決める)。
       backend を変えても、その backend の、その engine 用の preset を使う
     - ``engine_min_rms``: EnergyGate の閾値 (dBFS、CLI の ``--engine-min-rms``)。``-inf`` で外す
@@ -81,12 +83,15 @@ class EngineSpec:
     max_speech_ms: int | None = None
     vad: str | None = None
     engine_min_rms: float | None = None
+    min_silence_ms: int | None = None
 
     @property
     def label(self) -> str:
         label = f"{self.engine_id}-{self.model_size}" if self.model_size else self.engine_id
         if self.max_speech_ms is not None:
             label += f"-max{self.max_speech_ms}ms"
+        if self.min_silence_ms is not None:
+            label += f"-sil{self.min_silence_ms}ms"
         if self.vad is not None:
             label += f"-vad{self.vad}"
         if self.engine_min_rms is not None:
@@ -101,6 +106,7 @@ class EngineSpec:
         max_speech_ms: int | None = None,
         vad: str | None = None,
         engine_min_rms: float | None = None,
+        min_silence_ms: int | None = None,
     ) -> EngineSpec:
         """``"qwen3asr_large"`` や ``"whispers2t:large-v3"`` を読む。"""
         engine_id, _, size = text.partition(":")
@@ -108,12 +114,14 @@ class EngineSpec:
             raise ValueError(f"empty engine id in {text!r}")
         if max_speech_ms is not None and max_speech_ms <= 0:
             raise ValueError(f"max_speech_ms must be positive, got {max_speech_ms}")
+        if min_silence_ms is not None and min_silence_ms <= 0:
+            raise ValueError(f"min_silence_ms must be positive, got {min_silence_ms}")
         if vad is not None and vad not in VAD_BACKENDS:
             raise ValueError(f"vad must be one of {VAD_BACKENDS}, got {vad!r}")
         # CLI と同じく、NaN と +inf は受け付けない (-inf は EnergyGate を外す)
         if engine_min_rms is not None and (math.isnan(engine_min_rms) or engine_min_rms == math.inf):
             raise ValueError(f"engine_min_rms must be a number or -inf, got {engine_min_rms}")
-        return cls(engine_id, size or None, max_speech_ms, vad, engine_min_rms)
+        return cls(engine_id, size or None, max_speech_ms, vad, engine_min_rms, min_silence_ms)
 
 
 class _RecordingEngine:
@@ -136,16 +144,14 @@ class _RecordingEngine:
         return getattr(self._engine, name)
 
 
-def _with_max_speech(segmenter, max_speech_ms: int):
-    """CLI と同じ preset の VAD を、区間の長さの上限だけ変えて作り直す。"""
+def _with_vad_config(segmenter, **changes: int):
+    """CLI と同じ preset の VAD を、``changes`` の値 (``max_speech_ms``・``min_silence_ms``) だけ変えて作り直す。"""
     from dataclasses import replace
 
     from livecap_cli.vad import VADFileSegmenter, VADProcessor
 
     processor = segmenter._vad  # CLI の _build_file_segmenter が作った VADProcessor
-    return VADFileSegmenter(
-        VADProcessor(config=replace(processor.config, max_speech_ms=max_speech_ms), backend=processor._backend)
-    )
+    return VADFileSegmenter(VADProcessor(config=replace(processor.config, **changes), backend=processor._backend))
 
 
 def build_transcribe_args(spec: EngineSpec, *, device: str = "auto", language: str = "ja"):
@@ -180,12 +186,26 @@ def build_transcribe_args(spec: EngineSpec, *, device: str = "auto", language: s
     return args
 
 
-def _versions() -> dict[str, Any]:
-    out: dict[str, Any] = {"python": platform.python_version()}
-    with contextlib.suppress(Exception):
-        from importlib.metadata import version
+#: 書き起こしの結果と処理の時間に効く、ASR の実行のライブラリ (入っているものだけ、版を記録する)
+_RUNTIME_PACKAGES = ("transformers", "ctranslate2", "nemo_toolkit", "onnxruntime", "onnxruntime-gpu", "mistral_common")
 
-        out["livecap-cli"] = version("livecap-cli")
+
+def _versions() -> dict[str, str]:
+    """実行した環境 (OS・Python・livecap-cli・torch・見えている GPU・ASR の実行のライブラリの版)。
+
+    ``run.json`` の ``versions`` と、動画ごとの記録の ``timing_env`` (処理の時間を測った環境) に、ASR を動かした
+    装置 (``device``、``_engine_device``) を足して残す。``gpu`` は CUDA から見えている 1 台目の GPU の名前で、
+    ASR がそれを使ったとは限らない (``--device cpu`` や CPU だけの engine でも記録される。PR #524 F2)
+    """
+    from importlib.metadata import PackageNotFoundError, version
+
+    out: dict[str, str] = {
+        "platform": f"{platform.system()}-{platform.machine()}",
+        "python": platform.python_version(),
+    }
+    for name in ("livecap-cli", *_RUNTIME_PACKAGES):
+        with contextlib.suppress(PackageNotFoundError):
+            out[name] = version(name)
     with contextlib.suppress(Exception):
         import torch
 
@@ -193,6 +213,35 @@ def _versions() -> dict[str, Any]:
         if torch.cuda.is_available():
             out["gpu"] = torch.cuda.get_device_name(0)
     return out
+
+
+def _cuda_visible() -> bool:
+    with contextlib.suppress(Exception):
+        import torch
+
+        return bool(torch.cuda.is_available())
+    return False
+
+
+def _engine_device(engine: object) -> str:
+    """ASR を動かす装置: ``"cuda"`` か ``"cpu"``。engine から分からなければ ``"unknown"`` (PR #524 F2)。
+
+    torch の engine (Canary・Parakeet・Qwen3-ASR・Voxtral) は、選んだ装置を ``torch_device`` に持ち、``device``
+    は渡された値 (``None`` は自動) のまま。WhisperS2T (CUDA が使えなければ CPU にする) と ReazonSpeech (常に
+    CPU) は、選んだ装置を ``device`` に持つ。そこで ``torch_device`` を先に見る。CUDA が見えないのに
+    ``"cuda"`` なら、選んだ装置ではなく渡された値なので、分からないとする。WhisperS2T が GPU で動かせない
+    ときに CPU でやり直す動きは、評価では止めている (``build_transcribe_args``、PR #512 F4)。
+    """
+    for attr in ("torch_device", "device"):
+        value = getattr(engine, attr, None)
+        if value is None:
+            continue
+        if value == "cpu":
+            return "cpu"
+        if value == "cuda" and _cuda_visible():
+            return "cuda"
+        return "unknown"
+    return "unknown"
 
 
 def _reset_peak_gpu() -> None:
@@ -340,9 +389,19 @@ def _is_detail(item: Any, outcome: str) -> bool:
 
     engine が区間を 2 つ以上の部分に分けて書き起こしたときだけ、``parts`` (部分ごとの文・時刻・confidence) と
     ``part_separator`` もある (#518。confidence filter は部分ごとに判定する)。
+
+    ``process_sec`` は、CLI の後段 (EnergyGate・ASR・confidence filter) がその区間にかけた時間 (秒)。ASR の
+    結果が出るまでの待ちの推定に使う (#488 段階 3)。記録を足す前の記録には無い。測った環境は、動画ごとの記録の
+    ``timing_env`` にある。
     """
+    if not isinstance(item, dict):
+        return False
     keys = {"energy_dbfs", "text", "confidence"}
-    if not (isinstance(item, dict) and set(item) in (keys, keys | {"parts", "part_separator"})):
+    if "process_sec" in item:
+        if not (_is_number(item["process_sec"]) and item["process_sec"] >= 0):
+            return False
+        keys |= {"process_sec"}
+    if set(item) not in (keys, keys | {"parts", "part_separator"}):
         return False
     if not _is_number(item["energy_dbfs"]):
         return False
@@ -392,6 +451,10 @@ def _record_problem(record: Any) -> str | None:
             and all(_is_detail(d, s[2]) for d, s in zip(details, spans))
         ):
             return "'segment_details' does not match 'vad_segments' or has a malformed entry"
+    if "timing_env" in record:  # 処理の時間を測った環境 (#488 段階 3)。記録を足す前の記録には無い
+        env = record["timing_env"]
+        if not (isinstance(env, dict) and env and all(isinstance(k, str) and isinstance(v, str) for k, v in env.items())):
+            return "'timing_env' is not a non-empty mapping of strings"
     return None
 
 
@@ -507,12 +570,17 @@ def transcribe_videos(
     args = build_transcribe_args(spec, device=device, language=dataset.language)
     # CLI の _transcribe_file と同じ部品・同じ順序 (segmenter → preprocessor → engine → transcriber)
     segmenter = cli._build_file_segmenter(args)
-    if spec.max_speech_ms is not None:
-        segmenter = _with_max_speech(segmenter, spec.max_speech_ms)
+    vad_changes = {
+        key: value
+        for key, value in (("max_speech_ms", spec.max_speech_ms), ("min_silence_ms", spec.min_silence_ms))
+        if value is not None
+    }
+    if vad_changes:
+        segmenter = _with_vad_config(segmenter, **vad_changes)
     vad = getattr(segmenter, "_vad", None)  # VADFileSegmenter の VADProcessor (テストの偽物には無い)
     settings = {
         "args": {k: _json_value(getattr(args, k)) for k in _RECORDED_ARGS},
-        # 実際に使った VAD の設定 (preset の値と、上限を変えたときはその値)
+        # 実際に使った VAD の設定 (preset の値と、上限や無音の長さを変えたときはその値)
         "vad_config": None if vad is None else {k: getattr(vad.config, k) for k in vad.config.__slots__},
         "vad_backend": None if vad is None else vad._backend.name,
         # engine の書き起こし方の世代 (同じ引数でも、#518 の前後の WhisperS2T の記録を混ぜない)
@@ -556,6 +624,10 @@ def transcribe_videos(
             previous = {}
         audio_map = dict(previous.get("audio_sha256") or {}) if previous.get("settings_id") == settings_id else {}
         audio_map.update(audio_ids)
+        # 処理の時間を測った環境。run.json は最後に始めた実行の値に書き換わるので、動画ごとの記録にも残し、
+        # 再開で別の環境の時間が混ざったら、集計が待ちの推定を出さない。見えている GPU とは別に、読み込んだ engine が
+        # 選んだ装置を残し、OS・装置が違えば別の環境とする (PR #524 F2)
+        env = {**_versions(), "device": _engine_device(engine)}
         (dest / "run.json").write_text(
             json.dumps(
                 {
@@ -566,7 +638,7 @@ def transcribe_videos(
                     "settings_id": settings_id,
                     "audio_sha256": dict(sorted(audio_map.items())),
                     "load_sec": round(load_sec, 2),
-                    "versions": _versions(),
+                    "versions": env,
                 },
                 ensure_ascii=False,
                 indent=1,
@@ -594,11 +666,14 @@ def transcribe_videos(
                 }
                 _details.append(detail)
                 recorder.last = None
+                # CLI の後段がこの区間にかけた時間。ASR の結果が出るまでの待ちの推定に使う (#488 段階 3)
+                segment_started = time.perf_counter()
                 try:
                     outcome = _base(audio, sample_rate)
                 except Exception:
                     _out.append("error")
                     raise
+                detail["process_sec"] = round(time.perf_counter() - segment_started, 4)
                 if recorder.last is not None:  # ASR を呼んだ (EnergyGate で落ちなかった)
                     detail["text"] = recorder.last.text
                     detail["confidence"] = _confidence_json(recorder.last.engine_confidence)
@@ -650,6 +725,7 @@ def transcribe_videos(
                 "rtf": round(elapsed / video.duration_sec, 5),
                 "drop_counts": result.metadata.get("drop_counts") or {},
                 "segments": [[round(s.start, 3), round(s.end, 3), s.text] for s in result.subtitles],
+                "timing_env": env,
             }
             if matched:
                 record["vad_segments"] = [[round(s, 3), round(e, 3), o] for (s, e), o in zip(processed, outcomes)]
