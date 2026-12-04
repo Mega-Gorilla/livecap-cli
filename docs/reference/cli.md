@@ -66,7 +66,7 @@ livecap-cli diagnostics:
   Translator: not registered (fallback only)
 ```
 
-`Legacy model layouts` は root の中に残っている旧配置 (0.1.0 / 0.2.0 の HF cache 階層、engine subdir の重複、隔離された `*.invalid-*`) の一覧と合計サイズで、残骸が無ければ表示されません。削除はしません (取り込めるものは初回ロードで自動的に取り込まれます)。`--as-json` では `legacy_model_layouts: [{path, bytes}]` になります。
+`Legacy model layouts` は root の中に残っている旧配置 (0.1.0 / 0.2.0 の HF cache 階層、engine subdir の重複、0.3.0 までの Qwen3-ASR の非 `-hf` 版の正本 `Qwen--Qwen3-ASR-{0.6B,1.7B}/`、隔離された `*.invalid-*`) の一覧と合計サイズで、残骸が無ければ表示されません。削除はしません (取り込めるものは初回ロードで自動的に取り込まれます。Qwen3-ASR の非 `-hf` 版は `-hf` の正本へ変換されます)。`--as-json` では `legacy_model_layouts: [{path, bytes}]` になります。
 
 `External model caches` は root の**外** — 既定 HF cache (`~/.cache/huggingface/hub`、`HF_HOME` / `HF_HUB_CACHE` があればその解決先) と whisper_s2t の自前 cache (`%LOCALAPPDATA%\whisper_s2t\whisper_s2t\Cache\models` / `~/.cache/whisper_s2t/models`) — に残っている、**livecap-cli が使う repo だけ**の一覧です (他アプリのモデルは出しません)。0.1.0 以前の cli と 0.2.0 までの翻訳 (Riva / OPUS-MT の変換元) が落としていたもので、初回ロード時に copy (同一 volume なら hardlink) で `LIVECAP_CORE_MODELS_DIR` へ取り込みます。**外の cache は共用なので cli は削除しません**。
 
