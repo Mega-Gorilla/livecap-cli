@@ -63,6 +63,12 @@ class TestLoadSessions:
             (UNSCORED_WORD, False),
             ("me too yes please", True),
         ]
+        # 発話ごとにも同じ扱い (実時間で流して、発話の終わりの語を字幕と照らすのに使う)
+        assert [u.reference_parts() for u in session.utterances] == [
+            [("would you like some more wine", True)],
+            [(UNSCORED_WORD, False), ("me too", True)],
+            [("yes please", True)],
+        ]
 
     def test_an_unknown_tag_stops_when_loading(self, tmp_path: Path) -> None:
         data_dir, audio_dir = _write(tmp_path, [_utterance("P01", "0:00:01.00", "0:00:02.00", "hello [cough]")])

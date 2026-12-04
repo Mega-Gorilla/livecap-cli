@@ -26,9 +26,9 @@
     python -m benchmarks.longform transcribe --dataset earnings22 --split dev --engine qwen3asr_large \\
         --max-speech-ms 15000 --min-silence-ms 1000
 
-    # 実時間で流して、字幕が確定するまでの待ちを測る (同じ label のファイルでの記録があれば推定と並べる)
-    python -m benchmarks.longform replay --dataset dipco --split dev --engine qwen3asr_large \
-        --max-speech-ms 15000 --audio-id S02
+    # 実時間で流して、参照発話区間の終わりから確定字幕が出るまでを測る (DiPCo。replay/summary.md)
+    python -m benchmarks.longform replay --dataset dipco --split dev --engine qwen3asr_large \\
+        --max-speech-ms 15000 --audio-id S02 --audio-id S09
 
     # EnergyGate を外した記録から、EnergyGate と filter の閾値を変えた結果を計算する (drops.json / drops.md。YODAS2 だけ)
     python -m benchmarks.longform drops --split dev --verify-dir <既定で書き起こした出力先> \\
@@ -101,7 +101,11 @@ def main(argv: list[str] | None = None) -> int:
         "結果は '<engine>-gateoff' や '<engine>-gate-50db' に分けて保存する",
     )
 
-    r = sub.add_parser("replay", help="CLI の realtime と同じ部品に音声を実時間で流し、字幕が確定するまでの待ちを測る")
+    r = sub.add_parser(
+        "replay",
+        help="CLI の realtime と同じ部品に音声を実時間で流し、参照発話区間の終わりから確定字幕が出るまでを測る"
+        " (正解に発話ごとの時刻があるデータだけ。今は DiPCo。ほかのデータは診断の値だけ)",
+    )
     r.add_argument("--engine", required=True, help="engine id (transcribe と同じ)")
     _add_common(r, default_split="dev")
     r.add_argument("--device", choices=("auto", "gpu", "cpu"), default="auto", help="CLI の --device と同じ (既定: auto)")

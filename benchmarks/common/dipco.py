@@ -71,6 +71,13 @@ class DipcoUtterance:
     speaker_id: str
     words: str
 
+    def reference_parts(self) -> list[tuple[str, bool]]:
+        """この発話の ``(文, 採点するか)``。印の扱いは session の正解 (:meth:`DipcoSession.reference_parts`) と同じ。
+
+        実時間で流して、発話の終わりの語を字幕と照らし合わせるのに使う (#488 段階 3、``benchmarks.longform.replay``)。
+        """
+        return tagged_parts(self.words, tag=_TAG, unscored=UNSCORED_TAGS, dropped=DROPPED_TAGS)
+
 
 @dataclass(frozen=True)
 class DipcoSession:
