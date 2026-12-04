@@ -38,7 +38,10 @@ from benchmarks.common.audio_files import prepared_wav_problem
 from .recording import LongformRecording
 
 if TYPE_CHECKING:
+    import argparse
+
     from livecap_cli.engines.base_engine import EngineConfidence, TranscriptionPart
+    from livecap_cli.vad import VADProcessor
 
     from .datasets import LongformDataset
 
@@ -153,7 +156,7 @@ def _vad_changes(spec: EngineSpec) -> dict[str, int]:
     }
 
 
-def _changed_vad(processor, **changes: int):
+def _changed_vad(processor: VADProcessor, **changes: int) -> VADProcessor:
     """CLI と同じ preset の ``VADProcessor`` を、``changes`` の値だけ変えて作り直す (backend はそのまま)。
 
     ファイルの書き起こし (:func:`_with_vad_config`) と、実時間で流す ``replay`` が同じ作り方をするので、同じ設定なら
@@ -336,7 +339,7 @@ def _resume_view(settings: dict[str, Any]) -> dict[str, Any]:
     return view
 
 
-def _run_settings(args, vad, engine_id: str) -> dict[str, Any]:
+def _run_settings(args: argparse.Namespace, vad: VADProcessor | None, engine_id: str) -> dict[str, Any]:
     """結果に効く設定 (run.json と :func:`_settings_id` の元)。``vad`` は実際に使った ``VADProcessor`` (無ければ ``None``)。
 
     ファイルの書き起こしと、実時間で流す ``replay`` の両方が使う。CLI はどちらも同じ preset の VAD を作るので、同じ

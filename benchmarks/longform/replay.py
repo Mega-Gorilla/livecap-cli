@@ -76,6 +76,12 @@ from .runner import (
 )
 
 if TYPE_CHECKING:
+    import argparse
+
+    from livecap_cli.engines.base_engine import BaseEngine
+    from livecap_cli.engines.base_engine import TranscriptionResult as EngineOutput
+    from livecap_cli.transcription.result import TranscriptionResult
+
     from .datasets import LongformDataset
 
 __all__ = [
@@ -198,7 +204,7 @@ class _RecordingCoalescer(ResultCoalescer):
         #: (時刻, 区間の始め, 区間の終わり, 音声が尽きたあとか)
         self.pushed: list[tuple[float, float, float, bool]] = []
 
-    def push(self, result, now):
+    def push(self, result: TranscriptionResult, now: float) -> list[TranscriptionResult]:
         self.pushed.append((self._clock(), float(result.start_time), float(result.end_time), self._at_end()))
         return super().push(result, now)
 
@@ -206,19 +212,19 @@ class _RecordingCoalescer(ResultCoalescer):
 class _TimedEngine:
     """engine の ``transcribe`` の始めと終わりの時刻と、渡された音声の長さを残す (確定と途中結果の両方)。"""
 
-    def __init__(self, engine, clock: Callable[[], float]) -> None:
+    def __init__(self, engine: BaseEngine, clock: Callable[[], float]) -> None:
         self._engine = engine
         self._clock = clock
         self.calls: list[tuple[float, float, float]] = []
 
-    def transcribe(self, audio, sample_rate):
+    def transcribe(self, audio: np.ndarray, sample_rate: int) -> EngineOutput:
         started = self._clock()
         try:
             return self._engine.transcribe(audio, sample_rate)
         finally:
             self.calls.append((started, self._clock(), len(audio) / sample_rate))
 
-    def __getattr__(self, name: str):
+    def __getattr__(self, name: str) -> Any:
         return getattr(self._engine, name)
 
 
@@ -355,7 +361,7 @@ def _code_version() -> dict[str, Any]:
     return {"commit": commit, "dirty": bool(changed)}
 
 
-def _check_supported(args) -> None:
+def _check_supported(args: argparse.Namespace) -> None:
     """CLI の realtime で、ここが組まない部品 (既定で切れているもの) が入っていないこと。"""
     if args.noise_gate or args.transient_filter != "off":
         raise ValueError("replay builds the CLI realtime defaults only (no --noise-gate, --transient-filter off)")
