@@ -234,6 +234,9 @@ def test_records_the_energy_and_the_raw_asr_output_of_each_vad_segment(tmp_path:
     assert details[0]["energy_dbfs"] > -45.0 > details[2]["energy_dbfs"]
     # どの区間にも、CLI の後段にかけた時間が残る (EnergyGate で落ちた区間も。#488 段階 3)
     assert all(isinstance(d["process_sec"], float) and d["process_sec"] >= 0 for d in details)
+    # その時間を測った環境も、動画ごとに残る (PR #524 F2)
+    assert record["timing_env"] == json.loads((dest / "run.json").read_text(encoding="utf-8"))["versions"]
+    assert {"python", "livecap-cli"} <= set(record["timing_env"])
     assert load_hypotheses(dest, videos)["AAAAAAAAAAA"] == [(0.0, 0.7, "区間1")]
 
 
@@ -247,6 +250,12 @@ def test_a_record_with_a_broken_process_time_is_not_scored(tmp_path: Path, fake_
         record["segment_details"][0]["process_sec"] = bad
         path.write_text(json.dumps(record), encoding="utf-8")
         with pytest.raises(ValueError, match="segment_details"):
+            load_hypotheses(dest, videos)
+    record["segment_details"][0]["process_sec"] = 0.1
+    for bad in ({}, {"gpu": 1}, "GPU A"):  # 測った環境も同じ (PR #524 F2)
+        record["timing_env"] = bad
+        path.write_text(json.dumps(record), encoding="utf-8")
+        with pytest.raises(ValueError, match="timing_env"):
             load_hypotheses(dest, videos)
 
 
@@ -797,8 +806,12 @@ def test_min_silence_option_merges_segments_and_is_in_the_label() -> None:
     assert len(merged(audio, RATE)) == 1  # 1 秒より短い間では切れない
 
 
-def _timed_record(spans: list[list], process_secs: list[float] | None) -> dict:
-    """区間の記録と、区間ごとの処理の時間 (``None`` なら記録を足す前の形) を持つ動画の記録。"""
+ENV_A = {"python": "3.12.0", "torch": "2.9.1", "gpu": "GPU A"}
+ENV_B = {"python": "3.12.0", "torch": "2.9.1", "gpu": "GPU B"}
+
+
+def _timed_record(spans: list[list], process_secs: list[float] | None, env: dict | None = ENV_A) -> dict:
+    """区間の記録と、区間ごとの処理の時間 (``None`` なら記録を足す前の形) と、測った環境を持つ動画の記録。"""
     confidence = {
         "no_speech_prob": None, "avg_logprob": -0.1, "compression_ratio": None, "token_confidence_mean": None, "raw": {},
     }
@@ -811,42 +824,129 @@ def _timed_record(spans: list[list], process_secs: list[float] | None) -> dict:
         if process_secs is not None:
             detail["process_sec"] = process_secs[n]
         details.append(detail)
-    return {
+    record = {
         "success": True, "error": None, "elapsed_sec": 1.0, "duration_sec": 10.0, "drop_counts": {},
         "segments": [[s, e, "はい"] for s, e, o in spans if o == "asr"], "vad_segments": spans, "segment_details": details,
     }
+    if process_secs is not None and env is not None:
+        record["timing_env"] = env
+    return record
 
 
-def test_caption_wait_is_estimated_from_the_segment_times(tmp_path: Path) -> None:
-    """字幕が確定するまでの待ちを、区間を閉じた時刻と区間ごとの処理の時間から推定する (#488 段階 3)。
-
-    区間は閉じた時刻に処理を始め、前の区間の処理が終わっていなければ待つ。字幕を出した区間の各時点の待ちを、
-    話した時間で重み付けして P50 / P95 を出す。
-    """
+def _timed_videos(n: int) -> list[Yodas2Video]:
     from benchmarks.common.yodas2 import Yodas2Segment
 
     reference = (Yodas2Segment(0.0, 1.0, "はい"),)
-    videos = [Yodas2Video("TIMEDTIMEDT", "test", "1", 10.0, "other", (), -20.0, "ja000", "00000001", reference)]
+    return [
+        Yodas2Video(f"TIMEDTIMED{i}", "test", "1", 10.0, "other", (), -20.0, "ja000", "00000001", reference) for i in range(n)
+    ]
+
+
+def _write_label(out: Path, label: str, records: list[dict], videos: list[Yodas2Video]) -> None:
+    (out / label).mkdir()
+    (out / label / "run.json").write_text(json.dumps({"load_sec": 1.0}), encoding="utf-8")
+    for video, record in zip(videos, records):
+        (out / label / f"{video.audio_id}.json").write_text(json.dumps(record), encoding="utf-8")
+
+
+def test_asr_wait_is_estimated_from_the_segment_times(tmp_path: Path) -> None:
+    """ASR の結果が出るまでの待ちを、区間を閉じた時刻と区間ごとの処理の時間から推定する (#488 段階 3、PR #524 F1)。
+
+    区間は閉じた時刻に処理を始め、前の区間の処理が終わっていなければ待つ。字幕を出した区間について、区間内の
+    各時点からの待ち (区間の長さで重み付け) と、区間を閉じてからの待ち (区間ごとに 1 つ) を分けて出す。
+    """
+    videos = _timed_videos(1)
     spans = [[0.0, 2.0, "asr"], [2.0, 3.0, "asr"], [5.0, 6.0, "energy_gate:low_rms"], [6.0, 8.0, "asr"]]
-    for label, secs in (("timed", [1.5, 0.5, 0.0, 0.2]), ("untimed", None)):
-        (tmp_path / label).mkdir()
-        (tmp_path / label / "run.json").write_text(json.dumps({"load_sec": 1.0}), encoding="utf-8")
-        (tmp_path / label / "TIMEDTIMEDT.json").write_text(json.dumps(_timed_record(spans, secs)), encoding="utf-8")
+    _write_label(tmp_path, "timed", [_timed_record(spans, [1.5, 0.5, 0.0, 0.2])], videos)
+    _write_label(tmp_path, "untimed", [_timed_record(spans, None)], videos)
 
     results = summarize(tmp_path, ["timed", "untimed"], videos, split="test", dataset=YODAS2)["results"]
 
-    # 確定の時刻: 1 つ目 2.0 + 1.5 = 3.5、2 つ目は 1 つ目を待って 3.5 + 0.5 = 4.0、EnergyGate の区間は字幕を出さない、
-    # 4 つ目 8.0 + 0.2 = 8.2。待ちは [1.5, 3.5]・[1.0, 2.0]・[0.2, 2.2] に一様 (重み 2・1・2)
-    assert results["timed"]["speed"]["caption_wait_sec"] == {"p50": 1.73, "p95": 3.25, "max": 3.5}
+    # 結果の時刻: 1 つ目 2.0 + 1.5 = 3.5、2 つ目は 1 つ目を待って 3.5 + 0.5 = 4.0、EnergyGate の区間は字幕を出さない、
+    # 4 つ目 8.0 + 0.2 = 8.2。区間内の各時点からは [1.5, 3.5]・[1.0, 2.0]・[0.2, 2.2] に一様 (重み 2・1・2)、
+    # 区間を閉じてからは 1.5・1.0・0.2
+    speed = results["timed"]["speed"]
+    assert speed["asr_wait_from_points_sec"] == {"p50": 1.73, "p95": 3.25, "max": 3.5}
+    assert speed["asr_wait_from_segment_end_sec"] == {"p50": 1.0, "p95": 1.5, "max": 1.5}
+    assert speed["asr_wait_env"] == ENV_A and "asr_wait_unavailable" not in speed
     # 処理の時間の記録が無い結果には、項目ごと出さない (記録を足す前の集計の形を変えない)
-    assert "caption_wait_sec" not in results["untimed"]["speed"]
+    assert not any(key.startswith("asr_wait") for key in results["untimed"]["speed"])
     md = (tmp_path / "summary.md").read_text(encoding="utf-8")
-    assert "## 字幕が確定するまでの待ち (推定、秒)" in md
-    assert "| `timed` | 1.73 | 3.25 | 3.5 |" in md and "| `untimed` | — | — | — |" in md
+    assert "## ASR の結果が出るまでの待ち (ファイルでの処理の時間からの推定、秒)" in md
+    assert "| `timed` | 1.73 | 3.25 | 3.5 | 1.00 | 1.50 | 1.5 | GPU A |" in md
+    assert "| `untimed` | — | — | — | — | — | — | 処理の時間を記録する前の結果 |" in md
+    assert "実際の発話の終わりから字幕が出るまでの遅れではない" in md
 
     # どの結果にも処理の時間が無ければ、節を出さない
     summarize(tmp_path, ["untimed"], videos, split="test", dataset=YODAS2)
-    assert "字幕が確定するまでの待ち" not in (tmp_path / "summary.md").read_text(encoding="utf-8")
+    assert "ASR の結果が出るまでの待ち" not in (tmp_path / "summary.md").read_text(encoding="utf-8")
+
+
+def test_the_wait_from_points_grows_with_the_segment_but_the_wait_after_closing_does_not(tmp_path: Path) -> None:
+    """区間内の各時点からの待ちは区間が長いほど大きく、区間を閉じてからの待ちは処理の時間だけ (PR #524 F1)。
+
+    2 つを分けて出すのは、区間の長い設定が、閉じてからの遅れは同じでも、各時点からの値で不利に見えるため。
+    """
+    videos = _timed_videos(1)
+    _write_label(tmp_path, "short", [_timed_record([[0.0, 1.0, "asr"]], [0.2])], videos)
+    _write_label(tmp_path, "long", [_timed_record([[0.0, 10.0, "asr"]], [0.2])], videos)
+
+    results = summarize(tmp_path, ["short", "long"], videos, split="test", dataset=YODAS2)["results"]
+
+    assert results["short"]["speed"]["asr_wait_from_points_sec"]["p95"] == 1.15
+    assert results["long"]["speed"]["asr_wait_from_points_sec"]["p95"] == 9.7
+    for label in ("short", "long"):
+        assert results[label]["speed"]["asr_wait_from_segment_end_sec"] == {"p50": 0.2, "p95": 0.2, "max": 0.2}
+
+
+def test_asr_wait_is_not_shown_when_the_timings_are_mixed_or_missing(tmp_path: Path) -> None:
+    """別の環境で測った時間が混ざった・環境の記録が無い・一部に時間が無い結果には、待ちを出さず理由を出す (PR #524 F2)。"""
+    videos = _timed_videos(2)
+    spans = [[0.0, 2.0, "asr"]]
+    _write_label(tmp_path, "mixed", [_timed_record(spans, [0.5], ENV_A), _timed_record(spans, [0.5], ENV_B)], videos)
+    _write_label(tmp_path, "noenv", [_timed_record(spans, [0.5], None), _timed_record(spans, [0.5], None)], videos)
+    _write_label(tmp_path, "partial", [_timed_record(spans, [0.5], ENV_A), _timed_record(spans, None)], videos)
+    _write_label(tmp_path, "same", [_timed_record(spans, [0.5], ENV_B), _timed_record(spans, [0.5], ENV_B)], videos)
+
+    labels = ["mixed", "noenv", "partial", "same"]
+    results = summarize(tmp_path, labels, videos, split="test", dataset=YODAS2)["results"]
+
+    for label, reason in (("mixed", "mixed_env"), ("noenv", "unknown_env"), ("partial", "untimed")):
+        speed = results[label]["speed"]
+        assert speed["asr_wait_unavailable"] == reason, label
+        assert not {"asr_wait_from_points_sec", "asr_wait_from_segment_end_sec", "asr_wait_env"} & set(speed), label
+    assert results["same"]["speed"]["asr_wait_env"] == ENV_B
+    md = (tmp_path / "summary.md").read_text(encoding="utf-8")
+    assert "| `mixed` | — | — | — | — | — | — | 測った環境が違う動画が混ざっている (別の環境で再開した) |" in md
+    assert "| `noenv` | — | — | — | — | — | — | 測った環境の記録が無い動画がある |" in md
+    assert "| `partial` | — | — | — | — | — | — | 処理の時間の記録が無い動画・区間がある |" in md
+    assert "| `same` | 1.50 | " in md
+
+
+def test_resuming_in_another_environment_hides_the_wait(tmp_path: Path, fake_cli, monkeypatch) -> None:
+    """動画ごとの記録に測った環境を残し、別の環境で再開した結果の待ちは出さない。やり直せば出る (PR #524 F2)。"""
+    from benchmarks.common.yodas2 import Yodas2Segment
+    from benchmarks.longform import runner
+
+    audio_dir, out_dir, plain = _two_videos(tmp_path)
+    reference = (Yodas2Segment(0.0, 1.0, "区間"),)  # 採点に正解が要る
+    videos = [Yodas2Video(v.audio_id, "test", "1", 3.0, "other", (), -20.0, "ja000", "00000001", reference) for v in plain]
+    spec = EngineSpec("qwen3asr")
+    monkeypatch.setattr(runner, "_versions", lambda: dict(ENV_A))
+    dest = transcribe_videos(spec, videos[:1], dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+    assert json.loads((dest / "AAAAAAAAAAA.json").read_text(encoding="utf-8"))["timing_env"] == ENV_A
+    # 残りを別の環境で再開する。run.json はこの実行の環境に書き換わるが、前の動画の記録は環境 A のまま
+    monkeypatch.setattr(runner, "_versions", lambda: dict(ENV_B))
+    transcribe_videos(spec, videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+    assert json.loads((dest / "run.json").read_text(encoding="utf-8"))["versions"] == ENV_B
+    assert json.loads((dest / "AAAAAAAAAAA.json").read_text(encoding="utf-8"))["timing_env"] == ENV_A
+    speed = summarize(out_dir, [spec.label], videos, split="test", dataset=YODAS2)["results"][spec.label]["speed"]
+    assert speed["asr_wait_unavailable"] == "mixed_env" and "asr_wait_from_points_sec" not in speed
+
+    # 同じ環境で全部やり直せば出る
+    transcribe_videos(spec, videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu", force=True)
+    speed = summarize(out_dir, [spec.label], videos, split="test", dataset=YODAS2)["results"][spec.label]["speed"]
+    assert speed["asr_wait_env"] == ENV_B and "asr_wait_unavailable" not in speed
 
 
 def test_vad_stats_are_not_shown_for_part_of_the_videos(tmp_path: Path) -> None:

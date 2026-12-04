@@ -7,7 +7,7 @@ EnergyGate の閾値、confidence filter) は :func:`livecap_cli.cli.build_parse
 
 処理の順序は CLI と同じ: VAD で区切る (1 秒ずつ流す) → EnergyGate → 認識 → confidence filter。
 
-出力: ``<out_dir>/<label>/<audio_id>.json`` (区間ごとの文と時刻、処理時間、drop の内訳、VAD の区間ごとの
+出力: ``<out_dir>/<label>/<audio_id>.json`` (区間ごとの文と時刻、処理時間と測った環境、drop の内訳、VAD の区間ごとの
 結果、どの設定・どの音声の結果か) と ``<out_dir>/<label>/run.json`` (その出力先で最後に始めた設定と、
 動画ごとに正とする音声の SHA-256)。VAD の区間ごとには、EnergyGate が見る音量と、ASR の生の出力 (confidence
 filter にかける前の文と confidence の値) も残す (``segment_details``)。EnergyGate や filter の閾値を変えたときの
@@ -186,12 +186,21 @@ def build_transcribe_args(spec: EngineSpec, *, device: str = "auto", language: s
     return args
 
 
-def _versions() -> dict[str, Any]:
-    out: dict[str, Any] = {"python": platform.python_version()}
-    with contextlib.suppress(Exception):
-        from importlib.metadata import version
+#: 書き起こしの結果と処理の時間に効く、ASR の実行のライブラリ (入っているものだけ、版を記録する)
+_RUNTIME_PACKAGES = ("transformers", "ctranslate2", "nemo_toolkit", "onnxruntime", "onnxruntime-gpu", "mistral_common")
 
-        out["livecap-cli"] = version("livecap-cli")
+
+def _versions() -> dict[str, str]:
+    """実行した環境 (Python・livecap-cli・torch・GPU・ASR の実行のライブラリの版)。
+
+    ``run.json`` の ``versions`` と、動画ごとの記録の ``timing_env`` (処理の時間を測った環境) に残す。
+    """
+    from importlib.metadata import PackageNotFoundError, version
+
+    out: dict[str, str] = {"python": platform.python_version()}
+    for name in ("livecap-cli", *_RUNTIME_PACKAGES):
+        with contextlib.suppress(PackageNotFoundError):
+            out[name] = version(name)
     with contextlib.suppress(Exception):
         import torch
 
@@ -347,8 +356,9 @@ def _is_detail(item: Any, outcome: str) -> bool:
     engine が区間を 2 つ以上の部分に分けて書き起こしたときだけ、``parts`` (部分ごとの文・時刻・confidence) と
     ``part_separator`` もある (#518。confidence filter は部分ごとに判定する)。
 
-    ``process_sec`` は、CLI の後段 (EnergyGate・ASR・confidence filter) がその区間にかけた時間 (秒)。字幕が
-    確定するまでの待ちの推定に使う (#488 段階 3)。記録を足す前の記録には無い。
+    ``process_sec`` は、CLI の後段 (EnergyGate・ASR・confidence filter) がその区間にかけた時間 (秒)。ASR の
+    結果が出るまでの待ちの推定に使う (#488 段階 3)。記録を足す前の記録には無い。測った環境は、動画ごとの記録の
+    ``timing_env`` にある。
     """
     if not isinstance(item, dict):
         return False
@@ -407,6 +417,10 @@ def _record_problem(record: Any) -> str | None:
             and all(_is_detail(d, s[2]) for d, s in zip(details, spans))
         ):
             return "'segment_details' does not match 'vad_segments' or has a malformed entry"
+    if "timing_env" in record:  # 処理の時間を測った環境 (#488 段階 3)。記録を足す前の記録には無い
+        env = record["timing_env"]
+        if not (isinstance(env, dict) and env and all(isinstance(k, str) and isinstance(v, str) for k, v in env.items())):
+            return "'timing_env' is not a non-empty mapping of strings"
     return None
 
 
@@ -576,6 +590,9 @@ def transcribe_videos(
             previous = {}
         audio_map = dict(previous.get("audio_sha256") or {}) if previous.get("settings_id") == settings_id else {}
         audio_map.update(audio_ids)
+        # 処理の時間を測った環境。run.json は最後に始めた実行の値に書き換わるので、動画ごとの記録にも残し、
+        # 再開で別の環境の時間が混ざったら、集計が待ちの推定を出さない (PR #524 F2)
+        env = _versions()
         (dest / "run.json").write_text(
             json.dumps(
                 {
@@ -586,7 +603,7 @@ def transcribe_videos(
                     "settings_id": settings_id,
                     "audio_sha256": dict(sorted(audio_map.items())),
                     "load_sec": round(load_sec, 2),
-                    "versions": _versions(),
+                    "versions": env,
                 },
                 ensure_ascii=False,
                 indent=1,
@@ -673,6 +690,7 @@ def transcribe_videos(
                 "rtf": round(elapsed / video.duration_sec, 5),
                 "drop_counts": result.metadata.get("drop_counts") or {},
                 "segments": [[round(s.start, 3), round(s.end, 3), s.text] for s in result.subtitles],
+                "timing_env": env,
             }
             if matched:
                 record["vad_segments"] = [[round(s, 3), round(e, 3), o] for (s, e), o in zip(processed, outcomes)]
