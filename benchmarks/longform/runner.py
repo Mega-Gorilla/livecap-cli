@@ -666,7 +666,7 @@ def transcribe_videos(
                 }
                 _details.append(detail)
                 recorder.last = None
-                # CLI の後段がこの区間にかけた時間。リアルタイムで字幕が確定するまでの待ちを推定する (#488 段階 3)
+                # CLI の後段がこの区間にかけた時間。ASR の結果が出るまでの待ちの推定に使う (#488 段階 3)
                 segment_started = time.perf_counter()
                 try:
                     outcome = _base(audio, sample_rate)
