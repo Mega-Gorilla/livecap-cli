@@ -49,9 +49,9 @@ import subprocess
 import time
 from bisect import bisect_left
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Sequence
 
 import numpy as np
 
@@ -65,10 +65,12 @@ from .report import _asr_waits, _point_quantile
 from .runner import (
     EngineSpec,
     _audio_sha256,
+    _changed_vad,
     _engine_device,
     _read_record,
     _run_settings,
     _settings_id,
+    _vad_changes,
     _versions,
     build_transcribe_args,
 )
@@ -106,9 +108,17 @@ AMBIGUITY_SEC = 10.0
 #: 対象のうち、この秒数以内に字幕が出た割合を並べる
 WITHIN_SEC = (1.0, 2.0, 3.0, 5.0)
 
-#: 対象から外す理由 (正解だけで決まる) と、対象の結果
+#: 対象から外す理由 (正解だけで決まる)
 EXCLUDED = ("ends_unscored", "too_short", "ambiguous_reference")
-OUTCOMES = ("matched", "early", "matched_at_end", "ambiguous_caption", "missed")
+#: 対象の結果と、``summary.md`` の列の名前
+OUTCOME_TITLES = {
+    "matched": "照合できた",
+    "early": "終わりより前",
+    "matched_at_end": "終わりに出た",
+    "ambiguous_caption": "曖昧な字幕",
+    "missed": "見つからない",
+}
+OUTCOMES = tuple(OUTCOME_TITLES)
 
 
 class ClockedFileSource(AudioSource):
@@ -353,7 +363,7 @@ def _check_supported(args) -> None:
         raise ValueError("the CLI realtime requires a VAD")
 
 
-def _rounded(row: Sequence[Any]) -> list[Any]:
+def _rounded(row: Iterable[Any]) -> list[Any]:
     return [round(v, 4) if isinstance(v, float) else v for v in row]
 
 
@@ -381,7 +391,6 @@ def replay_videos(
 
     from livecap_cli import StreamTranscriber, cli
     from livecap_cli.runtime import configure_pytorch_runtime
-    from livecap_cli.vad import VADProcessor
 
     paths = {v.audio_id: audio_dir / f"{v.audio_id}.wav" for v in videos}
     missing = [audio_id for audio_id, path in paths.items() if not path.exists()]
@@ -398,11 +407,7 @@ def replay_videos(
     configure_pytorch_runtime()
     args = build_transcribe_args(spec, device=device, language=dataset.language)
     _check_supported(args)
-    vad_changes = {
-        key: value
-        for key, value in (("max_speech_ms", spec.max_speech_ms), ("min_silence_ms", spec.min_silence_ms))
-        if value is not None
-    }
+    vad_changes = _vad_changes(spec)
     dest = out_dir / spec.label / "replay"
     dest.mkdir(parents=True, exist_ok=True)
     code = _code_version()
@@ -414,10 +419,11 @@ def replay_videos(
             path = paths[video.audio_id]
             audio, rate = sf.read(path, dtype="float32")
             references = reference_utterances(video, dataset.language)
-            # CLI の realtime と同じ preset の VAD を、動画ごとに作る (前の動画の状態を持ち越さない)
+            # CLI の realtime と同じ preset の VAD を、動画ごとに作る (前の動画の状態を持ち越さない)。上限や無音の長さは
+            # ファイルの書き起こしと同じ作り方で変える
             vad = cli._get_vad_processor(args.language, args.vad, engine=args.engine)
             if vad_changes:
-                vad = VADProcessor(config=replace(vad.config, **vad_changes), backend=vad._backend)
+                vad = _changed_vad(vad, **vad_changes)
             # 結果に効く設定。ファイルの書き起こしと同じ識別子で、同じ設定の記録を照らす (PR #525 F2)
             settings = _run_settings(args, vad, spec.engine_id)
             padded = np.concatenate([audio, np.zeros(int(TAIL_SILENCE_SEC * rate), dtype=np.float32)])
@@ -478,8 +484,7 @@ def replay_videos(
                 "engine_calls": [_rounded(row) for row in timed.calls],
                 # 発話ごとの照合の結果 (文は残さない)。正解に発話ごとの時刻が無いデータでは None
                 "utterances": None if references is None else [
-                    {k: round(v, 4) if isinstance(v, float) else v for k, v in row.items()}
-                    for row in match_utterances(references, captions)
+                    dict(zip(row, _rounded(row.values()))) for row in match_utterances(references, captions)
                 ],
             }
             (dest / f"{video.audio_id}.json").write_text(
@@ -630,9 +635,13 @@ def _share(value: float | None) -> str:
     return "—" if value is None else f"{value * 100:.1f}%"
 
 
+#: 発話の照合の表の、音声と発話の種類のあとの列 (:func:`_utterance_rows` が同じ順に値を並べる)
+_UTTERANCE_COLUMNS = ("対象", *OUTCOME_TITLES.values(), "P50", "P95", "最長", *(f"{t:g} 秒以内" for t in WITHIN_SEC))
+
+
 def _utterance_rows(name: str, summary: dict[str, Any] | None) -> list[str]:
     if summary is None:
-        return [f"| {name} | — |" + " — |" * (len(OUTCOMES) + 4 + len(WITHIN_SEC))]
+        return [f"| {name} | — |" + " — |" * len(_UTTERANCE_COLUMNS)]
     lines = []
     for group, title in (("clear", "重ならない"), ("overlapped", "重なる")):
         g = summary[group]
@@ -649,7 +658,6 @@ def _utterance_rows(name: str, summary: dict[str, Any] | None) -> list[str]:
 def _markdown(label: str, summary: dict[str, Any]) -> str:
     total = summary["total"]
     mixed = summary["mixed"]
-    within = " | ".join(f"{t:g} 秒以内" for t in WITHIN_SEC)
     lines = [f"# 実時間で流した結果: `{label}`", ""]
     if mixed:
         lines += [
@@ -660,9 +668,8 @@ def _markdown(label: str, summary: dict[str, Any]) -> str:
     lines += [
         "## 参照発話区間の終わり → 確定字幕の出力 (秒)",
         "",
-        "| 音声 | 発話 | 対象 | 照合できた | 終わりより前 | 終わりに出た | 曖昧な字幕 | 見つからない | P50 | P95 | 最長 | "
-        f"{within} |",
-        "|---|---|" + "---:|" * (len(OUTCOMES) + 4 + len(WITHIN_SEC)),
+        "| 音声 | 発話 | " + " | ".join(_UTTERANCE_COLUMNS) + " |",
+        "|---|---|" + "---:|" * len(_UTTERANCE_COLUMNS),
     ]
     for audio_id, row in summary["videos"].items():
         lines += _utterance_rows(audio_id, row["utterances"])

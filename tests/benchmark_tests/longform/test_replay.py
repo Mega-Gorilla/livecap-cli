@@ -79,6 +79,11 @@ def _session(utterances: list[tuple[float, float, str, str]], duration_sec: floa
     )
 
 
+def _caption(shown_at: float, start: float, end: float, text: str, at_end: bool = False) -> Caption:
+    """受け取った確定字幕 (語は空白で区切っただけ。正規化した字幕として渡す)。"""
+    return Caption(shown_at, start, end, tuple(text.split()), at_end)
+
+
 def test_reference_utterances_exclude_what_cannot_be_matched_by_the_last_words() -> None:
     """正解だけで、対象から外す発話と、重なる発話が決まる (設定によらない)。"""
     session = _session([
@@ -118,17 +123,13 @@ def test_captions_are_matched_by_the_last_words_not_by_the_time_alone() -> None:
         (90.0, 92.0, "P01", "put it on the table"),
     ])
     refs = reference_utterances(session, "en")
-
-    def caption(shown_at: float, start: float, end: float, text: str, at_end: bool = False) -> Caption:
-        return Caption(shown_at, start, end, tuple(text.split()), at_end)
-
     captions = [
         # A と B が重なった区間。字幕は A の言葉だけ (区間は B の終わりにもかかる)
-        caption(3.8, 0.0, 3.2, "we went to the market"),
+        _caption(3.8, 0.0, 3.2, "we went to the market"),
         # 1 語の字幕 "yes" が保留され、次の字幕とまとめて出た
-        caption(59.5, 48.0, 53.2, "yes the budget is final"),
-        caption(82.0, 69.8, 72.1, "thank you all", at_end=True),
-        caption(93.0, 88.0, 92.1, "on the table put it on the table"),
+        _caption(59.5, 48.0, 53.2, "yes the budget is final"),
+        _caption(82.0, 69.8, 72.1, "thank you all", at_end=True),
+        _caption(93.0, 88.0, 92.1, "on the table put it on the table"),
     ]
     rows = match_utterances(refs, captions)
 
@@ -143,10 +144,6 @@ def test_captions_are_matched_by_the_last_words_not_by_the_time_alone() -> None:
     assert summary["clear"]["within"] == {"1": 0.0, "2": 0.0, "3": 0.0, "5": 0.0}
     assert summary["overlapped"]["targets"] == 2 and summary["overlapped"]["missed"] == 1
     assert summary["overlapped"]["within"]["2"] == 0.5
-
-
-def _caption(shown_at: float, start: float, end: float, text: str) -> Caption:
-    return Caption(shown_at, start, end, tuple(text.split()))
 
 
 def test_a_caption_of_the_first_half_is_not_taken_as_the_end() -> None:

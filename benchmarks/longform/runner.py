@@ -144,14 +144,33 @@ class _RecordingEngine:
         return getattr(self._engine, name)
 
 
-def _with_vad_config(segmenter, **changes: int):
-    """CLI と同じ preset の VAD を、``changes`` の値 (``max_speech_ms``・``min_silence_ms``) だけ変えて作り直す。"""
+def _vad_changes(spec: EngineSpec) -> dict[str, int]:
+    """``spec`` が CLI と同じ preset の VAD から変える値 (``max_speech_ms``・``min_silence_ms`` のうち渡したもの)。"""
+    return {
+        key: value
+        for key, value in (("max_speech_ms", spec.max_speech_ms), ("min_silence_ms", spec.min_silence_ms))
+        if value is not None
+    }
+
+
+def _changed_vad(processor, **changes: int):
+    """CLI と同じ preset の ``VADProcessor`` を、``changes`` の値だけ変えて作り直す (backend はそのまま)。
+
+    ファイルの書き起こし (:func:`_with_vad_config`) と、実時間で流す ``replay`` が同じ作り方をするので、同じ設定なら
+    同じ VAD の設定と ``settings_id`` になる (#488 段階 3)。
+    """
     from dataclasses import replace
 
-    from livecap_cli.vad import VADFileSegmenter, VADProcessor
+    from livecap_cli.vad import VADProcessor
 
-    processor = segmenter._vad  # CLI の _build_file_segmenter が作った VADProcessor
-    return VADFileSegmenter(VADProcessor(config=replace(processor.config, **changes), backend=processor._backend))
+    return VADProcessor(config=replace(processor.config, **changes), backend=processor._backend)
+
+
+def _with_vad_config(segmenter, **changes: int):
+    """CLI と同じ preset の VAD を、``changes`` の値 (``max_speech_ms``・``min_silence_ms``) だけ変えて作り直す。"""
+    from livecap_cli.vad import VADFileSegmenter
+
+    return VADFileSegmenter(_changed_vad(segmenter._vad, **changes))  # _vad は CLI の _build_file_segmenter が作ったもの
 
 
 def build_transcribe_args(spec: EngineSpec, *, device: str = "auto", language: str = "ja"):
@@ -586,11 +605,7 @@ def transcribe_videos(
     args = build_transcribe_args(spec, device=device, language=dataset.language)
     # CLI の _transcribe_file と同じ部品・同じ順序 (segmenter → preprocessor → engine → transcriber)
     segmenter = cli._build_file_segmenter(args)
-    vad_changes = {
-        key: value
-        for key, value in (("max_speech_ms", spec.max_speech_ms), ("min_silence_ms", spec.min_silence_ms))
-        if value is not None
-    }
+    vad_changes = _vad_changes(spec)
     if vad_changes:
         segmenter = _with_vad_config(segmenter, **vad_changes)
     vad = getattr(segmenter, "_vad", None)  # VADFileSegmenter の VADProcessor (テストの偽物には無い)
