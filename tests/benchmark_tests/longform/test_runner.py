@@ -236,7 +236,8 @@ def test_records_the_energy_and_the_raw_asr_output_of_each_vad_segment(tmp_path:
     assert all(isinstance(d["process_sec"], float) and d["process_sec"] >= 0 for d in details)
     # その時間を測った環境も、動画ごとに残る (PR #524 F2)
     assert record["timing_env"] == json.loads((dest / "run.json").read_text(encoding="utf-8"))["versions"]
-    assert {"python", "livecap-cli"} <= set(record["timing_env"])
+    assert {"platform", "python", "livecap-cli", "device"} <= set(record["timing_env"])
+    assert record["timing_env"]["device"] == "unknown"  # この engine は装置を持たない
     assert load_hypotheses(dest, videos)["AAAAAAAAAAA"] == [(0.0, 0.7, "区間1")]
 
 
@@ -806,8 +807,8 @@ def test_min_silence_option_merges_segments_and_is_in_the_label() -> None:
     assert len(merged(audio, RATE)) == 1  # 1 秒より短い間では切れない
 
 
-ENV_A = {"python": "3.12.0", "torch": "2.9.1", "gpu": "GPU A"}
-ENV_B = {"python": "3.12.0", "torch": "2.9.1", "gpu": "GPU B"}
+ENV_A = {"platform": "Linux-x86_64", "python": "3.12.0", "torch": "2.9.1", "gpu": "GPU A", "device": "cuda"}
+ENV_B = {"platform": "Linux-x86_64", "python": "3.12.0", "torch": "2.9.1", "gpu": "GPU B", "device": "cuda"}
 
 
 def _timed_record(spans: list[list], process_secs: list[float] | None, env: dict | None = ENV_A) -> dict:
@@ -873,7 +874,7 @@ def test_asr_wait_is_estimated_from_the_segment_times(tmp_path: Path) -> None:
     assert not any(key.startswith("asr_wait") for key in results["untimed"]["speed"])
     md = (tmp_path / "summary.md").read_text(encoding="utf-8")
     assert "## ASR の結果が出るまでの待ち (ファイルでの処理の時間からの推定、秒)" in md
-    assert "| `timed` | 1.73 | 3.25 | 3.5 | 1.00 | 1.50 | 1.5 | GPU A |" in md
+    assert "| `timed` | 1.73 | 3.25 | 3.5 | 1.00 | 1.50 | 1.5 | GPU A・Linux-x86_64 |" in md
     assert "| `untimed` | — | — | — | — | — | — | 処理の時間を記録する前の結果 |" in md
     assert "実際の発話の終わりから字幕が出るまでの遅れではない" in md
 
@@ -907,11 +908,21 @@ def test_asr_wait_is_not_shown_when_the_timings_are_mixed_or_missing(tmp_path: P
     _write_label(tmp_path, "noenv", [_timed_record(spans, [0.5], None), _timed_record(spans, [0.5], None)], videos)
     _write_label(tmp_path, "partial", [_timed_record(spans, [0.5], ENV_A), _timed_record(spans, None)], videos)
     _write_label(tmp_path, "same", [_timed_record(spans, [0.5], ENV_B), _timed_record(spans, [0.5], ENV_B)], videos)
+    # 同じ GPU・同じ版でも、OS か ASR を動かした装置が違えば別の環境 (PR #524 F2)
+    windows = {**ENV_A, "platform": "Windows-AMD64"}
+    _write_label(tmp_path, "os", [_timed_record(spans, [0.5], ENV_A), _timed_record(spans, [0.5], windows)], videos)
+    on_cpu = {**ENV_A, "device": "cpu"}
+    _write_label(tmp_path, "device", [_timed_record(spans, [0.5], ENV_A), _timed_record(spans, [0.5], on_cpu)], videos)
+    # 装置を記録する前の環境 (OS も無い)。値は出すが、装置は未確認と出し、見えている GPU を装置として出さない
+    before = {"python": "3.12.0", "torch": "2.9.1", "gpu": "GPU A"}
+    _write_label(tmp_path, "nodevice", [_timed_record(spans, [0.5], before), _timed_record(spans, [0.5], before)], videos)
 
-    labels = ["mixed", "noenv", "partial", "same"]
+    labels = ["mixed", "noenv", "partial", "same", "os", "device", "nodevice"]
     results = summarize(tmp_path, labels, videos, split="test", dataset=YODAS2)["results"]
 
-    for label, reason in (("mixed", "mixed_env"), ("noenv", "unknown_env"), ("partial", "untimed")):
+    for label, reason in (
+        ("mixed", "mixed_env"), ("noenv", "unknown_env"), ("partial", "untimed"), ("os", "mixed_env"), ("device", "mixed_env"),
+    ):
         speed = results[label]["speed"]
         assert speed["asr_wait_unavailable"] == reason, label
         assert not {"asr_wait_from_points_sec", "asr_wait_from_segment_end_sec", "asr_wait_env"} & set(speed), label
@@ -921,6 +932,8 @@ def test_asr_wait_is_not_shown_when_the_timings_are_mixed_or_missing(tmp_path: P
     assert "| `noenv` | — | — | — | — | — | — | 測った環境の記録が無い動画がある |" in md
     assert "| `partial` | — | — | — | — | — | — | 処理の時間の記録が無い動画・区間がある |" in md
     assert "| `same` | 1.50 | " in md
+    assert results["nodevice"]["speed"]["asr_wait_env"] == before
+    assert "| 実行した装置は未確認 (見えている GPU: GPU A) |" in md
 
 
 def test_resuming_in_another_environment_hides_the_wait(tmp_path: Path, fake_cli, monkeypatch) -> None:
@@ -932,6 +945,7 @@ def test_resuming_in_another_environment_hides_the_wait(tmp_path: Path, fake_cli
     reference = (Yodas2Segment(0.0, 1.0, "区間"),)  # 採点に正解が要る
     videos = [Yodas2Video(v.audio_id, "test", "1", 3.0, "other", (), -20.0, "ja000", "00000001", reference) for v in plain]
     spec = EngineSpec("qwen3asr")
+    monkeypatch.setattr(runner, "_engine_device", lambda engine: "cuda")
     monkeypatch.setattr(runner, "_versions", lambda: dict(ENV_A))
     dest = transcribe_videos(spec, videos[:1], dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
     assert json.loads((dest / "AAAAAAAAAAA.json").read_text(encoding="utf-8"))["timing_env"] == ENV_A
@@ -947,6 +961,68 @@ def test_resuming_in_another_environment_hides_the_wait(tmp_path: Path, fake_cli
     transcribe_videos(spec, videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu", force=True)
     speed = summarize(out_dir, [spec.label], videos, split="test", dataset=YODAS2)["results"][spec.label]["speed"]
     assert speed["asr_wait_env"] == ENV_B and "asr_wait_unavailable" not in speed
+
+
+def test_a_cpu_run_is_shown_as_cpu_even_when_a_gpu_is_visible(tmp_path: Path, fake_cli, monkeypatch) -> None:
+    """GPU が見えていても、CPU で動かした結果は、測った環境を CPU と出す (PR #524 F2)。
+
+    見えている GPU (``gpu``) は残すが、ASR を動かした装置 (``device``) と分けて記録する。OS も残す。
+    """
+    import platform
+    import sys
+    from types import SimpleNamespace
+
+    from benchmarks.common.yodas2 import Yodas2Segment
+
+    cuda = SimpleNamespace(
+        is_available=lambda: True,
+        get_device_name=lambda index: "GPU X",
+        reset_peak_memory_stats=lambda: None,
+        max_memory_reserved=lambda: 0,
+    )
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(__version__="2.9.1", cuda=cuda))
+    fake_cli.device = "cpu"  # 選んだ装置を device に持つ engine (ReazonSpeech・WhisperS2T と同じ)
+    audio_dir, out_dir, plain = _two_videos(tmp_path)
+    reference = (Yodas2Segment(0.0, 1.0, "区間"),)
+    videos = [Yodas2Video(v.audio_id, "test", "1", 3.0, "other", (), -20.0, "ja000", "00000001", reference) for v in plain]
+    spec = EngineSpec("qwen3asr")
+    dest = transcribe_videos(spec, videos, dataset=YODAS2, audio_dir=audio_dir, out_dir=out_dir, device="cpu")
+
+    env = json.loads((dest / "AAAAAAAAAAA.json").read_text(encoding="utf-8"))["timing_env"]
+    os_name = f"{platform.system()}-{platform.machine()}"
+    assert (env["device"], env["gpu"], env["platform"]) == ("cpu", "GPU X", os_name)
+    speed = summarize(out_dir, [spec.label], videos, split="test", dataset=YODAS2)["results"][spec.label]["speed"]
+    assert speed["asr_wait_env"]["device"] == "cpu"
+    row = next(line for line in (out_dir / "summary.md").read_text(encoding="utf-8").splitlines() if line.endswith(f"| CPU・{os_name} |"))
+    assert "GPU X" not in row
+
+
+def test_the_device_is_the_one_the_engine_chose(monkeypatch) -> None:
+    """ASR を動かした装置は、engine が選んだ値から取る。分からなければ unknown (PR #524 F2)。
+
+    torch の engine は選んだ装置を ``torch_device`` に持ち、``device`` は渡された値のまま。WhisperS2T と
+    ReazonSpeech は選んだ装置を ``device`` に持つ。
+    """
+    from types import SimpleNamespace
+
+    from benchmarks.longform import runner
+
+    monkeypatch.setattr(runner, "_cuda_visible", lambda: True)
+    cases = [
+        (SimpleNamespace(torch_device="cuda", device=None), "cuda"),  # 自動で GPU を選んだ torch の engine
+        (SimpleNamespace(torch_device="cpu", device="cuda"), "cpu"),  # 渡された値ではなく、選んだ値を見る
+        (SimpleNamespace(device="cpu"), "cpu"),
+        (SimpleNamespace(device="cuda"), "cuda"),
+        (SimpleNamespace(device=None), "unknown"),  # 自動のまま、選んだ値を持たない
+        (SimpleNamespace(device="auto"), "unknown"),
+        (SimpleNamespace(), "unknown"),
+    ]
+    for engine, expected in cases:
+        assert runner._engine_device(engine) == expected, engine
+    # CUDA が見えないのに cuda なら、選んだ値ではない
+    monkeypatch.setattr(runner, "_cuda_visible", lambda: False)
+    assert runner._engine_device(SimpleNamespace(device="cuda")) == "unknown"
+    assert runner._engine_device(SimpleNamespace(torch_device="cpu")) == "cpu"
 
 
 def test_vad_stats_are_not_shown_for_part_of_the_videos(tmp_path: Path) -> None:

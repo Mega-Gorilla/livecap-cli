@@ -167,6 +167,22 @@ def _wait_cells(stats: dict | None) -> list[str]:
     return ["—"] * 3 if stats is None else [f"{stats['p50']:.2f}", f"{stats['p95']:.2f}", f"{stats['max']:.1f}"]
 
 
+def _env_note(env: dict[str, str]) -> str:
+    """表の「測った環境」の列: ASR を動かした装置 (GPU なら名前、CPU なら CPU) と OS (PR #524 F2)。
+
+    見えている GPU (``gpu``) は、ASR がそれを使ったときだけ装置として出す。装置が分からない記録 (engine から
+    分からなかった、または装置を記録する前の結果) は「未確認」とする。
+    """
+    device, gpu = env.get("device"), env.get("gpu")
+    if device == "cpu":
+        note = "CPU"
+    elif device == "cuda":
+        note = gpu or "GPU (名前の記録なし)"
+    else:
+        note = "実行した装置は未確認" + (f" (見えている GPU: {gpu})" if gpu else "")
+    return f"{note}・{env['platform']}" if "platform" in env else note
+
+
 def _pct(x: float) -> str:
     return f"{x * 100:.2f}"
 
@@ -253,7 +269,7 @@ def summarize(
         for label in ranked:
             sp = results[label]["speed"]
             if "asr_wait_env" in sp:
-                note = sp["asr_wait_env"].get("gpu") or "GPU なし"
+                note = _env_note(sp["asr_wait_env"])
             else:
                 note = _WAIT_UNAVAILABLE.get(sp.get("asr_wait_unavailable"), "処理の時間を記録する前の結果")
             cells = _wait_cells(sp.get("asr_wait_from_points_sec")) + _wait_cells(sp.get("asr_wait_from_segment_end_sec"))
@@ -269,7 +285,8 @@ def summarize(
             "どちらも、実際の発話の終わりから字幕が出るまでの遅れではない。入らないもの: 発話の終わりから VAD が区間を"
             "閉じるまでの無音の待ち (`min_silence_ms`)、リアルタイムの途中結果の書き起こし直し、短い結果を後ろとまとめる"
             "保留 (`ResultCoalescer`、次の結果か 5 秒分の音声を待つ)。発話の終わりからの遅れは、実時間で流して測る。"
-            "処理の時間は、測った環境 (GPU・ライブラリの版) で変わるので、同じ環境で測った結果どうしだけを比べる。",
+            "処理の時間は、測った環境 (OS・ASR を動かした装置・ライブラリの版) で変わるので、同じ環境で測った結果"
+            "どうしだけを比べる。「測った環境」の列は、ASR を動かした装置 (GPU の名前か CPU) と OS。",
             "",
         ]
     lines += [

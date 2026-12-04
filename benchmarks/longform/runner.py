@@ -191,13 +191,18 @@ _RUNTIME_PACKAGES = ("transformers", "ctranslate2", "nemo_toolkit", "onnxruntime
 
 
 def _versions() -> dict[str, str]:
-    """実行した環境 (Python・livecap-cli・torch・GPU・ASR の実行のライブラリの版)。
+    """実行した環境 (OS・Python・livecap-cli・torch・見えている GPU・ASR の実行のライブラリの版)。
 
-    ``run.json`` の ``versions`` と、動画ごとの記録の ``timing_env`` (処理の時間を測った環境) に残す。
+    ``run.json`` の ``versions`` と、動画ごとの記録の ``timing_env`` (処理の時間を測った環境) に、ASR を動かした
+    装置 (``device``、``_engine_device``) を足して残す。``gpu`` は CUDA から見えている 1 台目の GPU の名前で、
+    ASR がそれを使ったとは限らない (``--device cpu`` や CPU だけの engine でも記録される。PR #524 F2)
     """
     from importlib.metadata import PackageNotFoundError, version
 
-    out: dict[str, str] = {"python": platform.python_version()}
+    out: dict[str, str] = {
+        "platform": f"{platform.system()}-{platform.machine()}",
+        "python": platform.python_version(),
+    }
     for name in ("livecap-cli", *_RUNTIME_PACKAGES):
         with contextlib.suppress(PackageNotFoundError):
             out[name] = version(name)
@@ -208,6 +213,35 @@ def _versions() -> dict[str, str]:
         if torch.cuda.is_available():
             out["gpu"] = torch.cuda.get_device_name(0)
     return out
+
+
+def _cuda_visible() -> bool:
+    with contextlib.suppress(Exception):
+        import torch
+
+        return bool(torch.cuda.is_available())
+    return False
+
+
+def _engine_device(engine: object) -> str:
+    """ASR を動かす装置: ``"cuda"`` か ``"cpu"``。engine から分からなければ ``"unknown"`` (PR #524 F2)。
+
+    torch の engine (Canary・Parakeet・Qwen3-ASR・Voxtral) は、選んだ装置を ``torch_device`` に持ち、``device``
+    は渡された値 (``None`` は自動) のまま。WhisperS2T (CUDA が使えなければ CPU にする) と ReazonSpeech (常に
+    CPU) は、選んだ装置を ``device`` に持つ。そこで ``torch_device`` を先に見る。CUDA が見えないのに
+    ``"cuda"`` なら、選んだ装置ではなく渡された値なので、分からないとする。WhisperS2T が GPU で動かせない
+    ときに CPU でやり直す動きは、評価では止めている (``build_transcribe_args``、PR #512 F4)。
+    """
+    for attr in ("torch_device", "device"):
+        value = getattr(engine, attr, None)
+        if value is None:
+            continue
+        if value == "cpu":
+            return "cpu"
+        if value == "cuda" and _cuda_visible():
+            return "cuda"
+        return "unknown"
+    return "unknown"
 
 
 def _reset_peak_gpu() -> None:
@@ -591,8 +625,9 @@ def transcribe_videos(
         audio_map = dict(previous.get("audio_sha256") or {}) if previous.get("settings_id") == settings_id else {}
         audio_map.update(audio_ids)
         # 処理の時間を測った環境。run.json は最後に始めた実行の値に書き換わるので、動画ごとの記録にも残し、
-        # 再開で別の環境の時間が混ざったら、集計が待ちの推定を出さない (PR #524 F2)
-        env = _versions()
+        # 再開で別の環境の時間が混ざったら、集計が待ちの推定を出さない。見えている GPU とは別に、読み込んだ engine が
+        # 選んだ装置を残し、OS・装置が違えば別の環境とする (PR #524 F2)
+        env = {**_versions(), "device": _engine_device(engine)}
         (dest / "run.json").write_text(
             json.dumps(
                 {
