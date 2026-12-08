@@ -43,6 +43,13 @@ hardlink / copy だけで、**削除は絶対にしない** (``LegacyCandidate.c
   ``snapshot_download(local_dir=, cache_dir=)`` が ``cache_dir`` 側に残す refs だけの metadata
   (許可された transient) なので、旧配置として列挙も取り込みもしない
 * 旧側の削除に失敗しても取り込みは成功扱い (ログに残す。次回の scan で見える)
+
+**形式の違う旧版の repo から変換する** (:func:`convert_legacy_dir`、#471): Qwen3-ASR は 0.3.0 までの
+非 ``-hf`` の repo (``Qwen/Qwen3-ASR-*``) から ``-hf`` の repo へ移った。重みは同じなので、上の旧配置と
+同じ探し方・lock・manifest (``source="converted"``)・publish の規則で、旧版の配置を変換して
+正本にする (変換の中身は engine 側、``qwen3asr_checkpoint``)。**旧版の配置の削除だけは規則が違う**:
+変換では消さず、engine が正本を実際にロードできた後に :func:`remove_converted_sources` で消す
+(形式が違うので、正本が使えないと分かったときに戻せるのは旧版だけ)。
 """
 
 from __future__ import annotations
@@ -82,10 +89,12 @@ __all__ = [
     "KnownDestination",
     "KnownRepo",
     "LegacyCandidate",
+    "convert_legacy_dir",
     "external_hub_roots",
     "find_legacy_dirs",
     "migrate_dir",
     "migrate_nemo_file",
+    "remove_converted_sources",
     "remove_legacy_archives",
     "scan_external_caches",
     "scan_legacy_layouts",
@@ -478,6 +487,136 @@ def _migrate_dir_locked(
 
 
 # ---------------------------------------------------------------------------
+# 形式の違う旧版の repo から変換する (#471)
+# ---------------------------------------------------------------------------
+
+
+def convert_legacy_dir(
+    destination: Path,
+    *,
+    repo_id: str,
+    source_repo_id: str,
+    models_root: Path,
+    cache_root: Path,
+    staging_root: Path,
+    required: Sequence[str],
+    accepts: Callable[[Path], bool],
+    convert: Callable[[Path, Path], None],
+    verify: Callable[[Path], None],
+    engine_subdirs: Sequence[str] = (),
+    legacy_names: Sequence[str] = (),
+) -> Optional[Manifest]:
+    """形式の違う旧版の repo (``source_repo_id``) の配置を ``convert`` で変換し、``destination``
+    (``repo_id`` の正本) にする。作れたら manifest、作れなければ ``None`` (呼び出し側が download する)。
+
+    Qwen3-ASR の非 ``-hf`` → ``-hf`` (#471) のように、**repo は変わったが重みは使い回せる**場合のため。
+    枠組みは :func:`migrate_dir` と同じ:
+
+    * 候補は :func:`find_legacy_dirs` (``source_repo_id`` の hub snapshot → ``legacy_names`` の
+      flattened dir → engine subdir → root の外の hub snapshot)。``accepts(dir)`` を通るものだけ使う
+    * ``convert(source dir, payload dir)`` が payload に正本の中身を全部作る。``verify(payload)`` →
+      manifest (``source="converted"``) → ``publish_dir`` (validate 込み)
+    * ``verify(dir)`` は dir が ``repo_id`` の正本として公開できなければ例外を出す (重みの過不足など)。
+      manifest と ``required`` が見るのは「ファイルが揃っているか」までなので、publish の**前**に通す。
+      通らない payload を正本にすると、ロードに失敗 → 無効化 → 同じ旧版から変換、を繰り返して download に
+      進めない
+    * **旧版の配置はここでは消さない** (変換できたときも、正本が既にあるときも)。「公開できる」ことと
+      「model として使える」ことは別で、config や tokenizer が読めないことは実ロードまで分からない。
+      旧版を先に消すと、そのとき戻せない (PR #527 レビュー)。engine が正本を**disk から実際にロード
+      できた後**に :func:`remove_converted_sources` を呼んで消す
+    * 正本が既にあれば変換しない
+    * download / :func:`migrate_dir` と同じ destination 単位の lock を取る。``convert`` / ``verify`` は
+      lock の中で呼ぶので、``convert`` が使う一時的な置き場も ``convert`` の中で片付けること
+      (lock を放した後に消すと、同じ destination の次の呼び出しが使っている最中に消える)
+    """
+    destination = Path(destination)
+    required = tuple(required)
+    models_root = Path(models_root)
+    cache_root = Path(cache_root)
+    staging_root = Path(staging_root)
+    with model_lock(staging_root, destination):
+        manifest = validate_repo_dir(destination, repo_id=repo_id, required=required)
+        if manifest is not None:
+            return manifest
+
+        candidates = find_legacy_dirs(
+            repo_id=source_repo_id,
+            models_root=models_root,
+            cache_root=cache_root,
+            destination_name=destination.name,
+            engine_subdirs=engine_subdirs,
+            legacy_names=legacy_names,
+        )
+        for candidate in candidates:
+            if not accepts(candidate.source):
+                logger.info(f"変換できる形式ではない (skip): {candidate.source}")
+                continue
+            payload = staging_root / f"{destination.name}.convert-{uuid.uuid4().hex[:8]}"
+            try:
+                convert(candidate.source, payload)
+                verify(payload)
+                manifest = build_manifest_from_dir(payload, repo_id=repo_id, source="converted")
+                (payload / MANIFEST_NAME).write_text(manifest.to_json(), encoding="utf-8")
+                publish_dir(
+                    payload,
+                    destination,
+                    validate=lambda d: validate_repo_dir(d, repo_id=repo_id, required=required) is not None,
+                )
+            except Exception as exc:  # noqa: BLE001 - 次の候補 / download へ進む
+                logger.warning(f"旧版からの変換に失敗 (次へ): {candidate.source} ({exc})")
+                shutil.rmtree(payload, ignore_errors=True)
+                continue
+            shutil.rmtree(payload, ignore_errors=True)
+            logger.info(
+                f"旧版 ({source_repo_id}) から正本へ変換した: {candidate.source} -> {destination} "
+                f"({candidate.kind}{' / ' + candidate.note if candidate.note else ''})"
+            )
+            return validate_repo_dir(destination, repo_id=repo_id, required=required)
+    return None
+
+
+def remove_converted_sources(
+    destination: Path,
+    *,
+    repo_id: str,
+    source_repo_id: str,
+    models_root: Path,
+    cache_root: Path,
+    staging_root: Path,
+    required: Sequence[str],
+    engine_subdirs: Sequence[str] = (),
+    legacy_names: Sequence[str] = (),
+) -> None:
+    """形式の違う旧版の repo (``source_repo_id``) の配置のうち、root の中にあるものを消す (#471)。
+
+    **``destination`` (``repo_id`` の正本) を disk から実際にロードできた後にだけ呼ぶこと。** 旧版は
+    形式が違うので、正本が使えないと分かったときに戻せるのは旧版だけ (:func:`convert_legacy_dir`)。
+    memory cache から返したロードは、disk の正本を確かめたことにならない。
+
+    * :func:`convert_legacy_dir` と同じ候補 (:func:`find_legacy_dirs`) を、同じ destination 単位の lock の
+      中で消す。root の外の候補は消さない (``cleanup`` が空)
+    * lock の中で正本の manifest を見直し、正本が無い / 無効化されていれば何も消さない (ロードの後に別の
+      process が無効化した場合)
+    """
+    destination = Path(destination)
+    models_root = Path(models_root)
+    cache_root = Path(cache_root)
+    with model_lock(Path(staging_root), destination):
+        if validate_repo_dir(destination, repo_id=repo_id, required=tuple(required)) is None:
+            logger.info(f"正本が無効なので、旧版 ({source_repo_id}) の配置を残す: {destination}")
+            return
+        candidates = find_legacy_dirs(
+            repo_id=source_repo_id,
+            models_root=models_root,
+            cache_root=cache_root,
+            destination_name=destination.name,
+            engine_subdirs=engine_subdirs,
+            legacy_names=legacy_names,
+        )
+        _remove_legacy([path for c in candidates for path in c.cleanup], roots=(models_root, cache_root))
+
+
+# ---------------------------------------------------------------------------
 # single file (.nemo)
 # ---------------------------------------------------------------------------
 
@@ -674,9 +813,15 @@ class KnownDestination:
     path: str
     variant: Optional[str] = None
     required: Tuple[str, ...] = ()
+    #: 正本の manifest の repo id (``{repo}`` = この repo の id)。``None`` = この repo。形式の違う旧版
+    #: (Qwen3-ASR の非 ``-hf``) の cache は、変換先 (``{repo}-hf``) の正本があれば要らない (#471)
+    manifest_repo: Optional[str] = None
 
     def resolve(self, repo_id: str) -> str:
         return self.path.format(flat=repo_id.replace("/", "--"))
+
+    def manifest_repo_id(self, repo_id: str) -> str:
+        return self.manifest_repo.format(repo=repo_id) if self.manifest_repo else repo_id
 
     @property
     def is_single_file(self) -> bool:
@@ -730,6 +875,9 @@ _QWEN3ASR_REQUIRED = (
     "chat_template.jinja",
 )
 
+#: 非 -hf 版 (0.3.0 まで) の repo から変換して作る正本 (#471): ``Qwen/Qwen3-ASR-0.6B`` → ``Qwen--Qwen3-ASR-0.6B-hf/``
+_QWEN3ASR_CONVERTED = KnownDestination("{flat}-hf", required=_QWEN3ASR_REQUIRED, manifest_repo="{repo}-hf")
+
 #: root の外の cache を列挙するときの対象 (他アプリのモデルは出さない) と、その採用判定に使う正本。
 #: engine / translator の実 repo id / 正本 path / variant / required と一致することを
 #: ``tests/core/engines/test_model_store_contract.py`` で固定する (scan は engine を import しない —
@@ -737,6 +885,9 @@ _QWEN3ASR_REQUIRED = (
 KNOWN_MODEL_REPOS = (
     KnownRepo("Qwen/Qwen3-ASR-0.6B-hf", (KnownDestination("{flat}", required=_QWEN3ASR_REQUIRED),)),
     KnownRepo("Qwen/Qwen3-ASR-1.7B-hf", (KnownDestination("{flat}", required=_QWEN3ASR_REQUIRED),)),
+    # 0.3.0 までの非 -hf 版。初回ロードで -hf の正本へ変換する (#471)。-hf の正本があれば要らない
+    KnownRepo("Qwen/Qwen3-ASR-0.6B", (_QWEN3ASR_CONVERTED,)),
+    KnownRepo("Qwen/Qwen3-ASR-1.7B", (_QWEN3ASR_CONVERTED,)),
     KnownRepo("Systran/faster-whisper-tiny", _whisper("tiny")),
     KnownRepo("Systran/faster-whisper-base", _whisper("base")),
     KnownRepo("Systran/faster-whisper-small", _whisper("small")),
@@ -782,6 +933,8 @@ KNOWN_MODEL_REPOS = (
 LEGACY_ENGINE_SUBDIRS = ("parakeet", "parakeet_ja", "canary", "reazonspeech", "voxtral", "qwen3asr", "whispers2t")
 #: #456 以前の正本 dir 名 (root 直下)。engine の ``RepoDirSpec.legacy_names`` と同じ値 (scan は engine を import しない)
 LEGACY_ROOT_DIR_NAMES = ("sherpa-onnx-zipformer-ja-reazonspeech-2024-08-01",)
+#: 形式の違う旧版の正本 dir 名 (root 直下)。初回ロードで変換して消すので、残っていれば旧配置 (#471)
+LEGACY_CONVERTIBLE_DIR_NAMES = ("Qwen--Qwen3-ASR-0.6B", "Qwen--Qwen3-ASR-1.7B")
 
 
 @dataclass(frozen=True)
@@ -831,7 +984,10 @@ def _missing_destinations(models_root: Path, repo_id: str, known: KnownRepo) -> 
                 missing.append(relative)
             continue
         if not target.is_dir() or validate_repo_dir(
-            target, repo_id=repo_id, variant=destination.variant, required=destination.required
+            target,
+            repo_id=destination.manifest_repo_id(repo_id),
+            variant=destination.variant,
+            required=destination.required,
         ) is None:
             missing.append(relative)
     return tuple(missing)
@@ -899,6 +1055,7 @@ def scan_legacy_layouts(models_root: Path, cache_root: Path) -> List[Tuple[Path,
             elif child.is_dir() and (
                 child.name in LEGACY_ENGINE_SUBDIRS
                 or child.name in LEGACY_ROOT_DIR_NAMES
+                or child.name in LEGACY_CONVERTIBLE_DIR_NAMES
                 or child.name.startswith("whispers2t_")
             ):
                 size = _dir_size(child)

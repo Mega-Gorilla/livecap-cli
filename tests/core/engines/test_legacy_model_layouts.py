@@ -1062,3 +1062,282 @@ class TestShardedMigration:
 
         assert manifest is None and not (models_root / DEST).exists()
         assert snapshot.is_dir(), "取り込めない旧配置は消さない"
+
+
+class TestConvertLegacyDir:
+    """形式の違う旧版の repo から変換して正本を作る (#471)。枠組みは ``migrate_dir`` と同じ:
+    候補の順、``accepts`` で絞る、manifest (``source="converted"``) → publish、root の外は読むだけ。
+
+    旧版の配置の削除だけは違う (PR #527 レビュー): 変換では消さない。変換した payload は publish の前に
+    ``verify`` を通し、旧版は engine が正本を実際にロードできた後に ``remove_converted_sources`` で消す。"""
+
+    OLD_REPO = "org/model-old"
+    OLD_DIR = "org--model-old"
+    OLD_FILES = {"config.json": b'{"old": true}', "weights.bin": b"o" * 16}
+
+    def _convert(self, models_root, cache_root, *, convert=None, accepts=None, calls=None, verify=None):
+        def default_convert(source: Path, payload: Path) -> None:
+            if calls is not None:
+                calls.append(source)
+            payload.mkdir(parents=True)
+            (payload / "config.json").write_bytes(b"{}")
+            (payload / "model.bin").write_bytes((source / "weights.bin").read_bytes())
+
+        return legacy.convert_legacy_dir(
+            models_root / DEST,
+            repo_id=REPO,
+            source_repo_id=self.OLD_REPO,
+            models_root=models_root,
+            cache_root=cache_root,
+            staging_root=cache_root / "downloads",
+            required=REQUIRED,
+            accepts=accepts or (lambda d: (d / "weights.bin").is_file()),
+            convert=convert or default_convert,
+            verify=verify or (lambda d: None),
+            legacy_names=(self.OLD_DIR,),
+        )
+
+    def _remove(self, models_root, cache_root) -> None:
+        """engine が正本をロードできた後に呼ぶ片付け。"""
+        legacy.remove_converted_sources(
+            models_root / DEST,
+            repo_id=REPO,
+            source_repo_id=self.OLD_REPO,
+            models_root=models_root,
+            cache_root=cache_root,
+            staging_root=cache_root / "downloads",
+            required=REQUIRED,
+            legacy_names=(self.OLD_DIR,),
+        )
+
+    def test_converts_the_old_canonical_dir_and_keeps_it_until_the_load(self, roots):
+        models_root, cache_root = roots
+        old = write_repo_dir(models_root / self.OLD_DIR, self.OLD_FILES, repo_id=self.OLD_REPO)
+
+        manifest = self._convert(models_root, cache_root)
+
+        assert manifest is not None and manifest.source == "converted" and manifest.repo_id == REPO
+        assert (models_root / DEST / "model.bin").read_bytes() == b"o" * 16
+        assert ms.validate_repo_dir(old, repo_id=self.OLD_REPO) is not None, "変換しただけでは旧版を消さない"
+        assert not [p for p in (cache_root / "downloads").iterdir() if ".convert-" in p.name], "payload を残さない"
+
+        self._remove(models_root, cache_root)
+
+        assert not old.exists(), "正本をロードできた後に、root の中の旧版を消す (二重保持の解消)"
+
+    def test_hub_snapshot_is_tried_first_and_every_in_root_copy_is_removed_after_the_load(self, roots):
+        models_root, cache_root = roots
+        snapshot = write_hub_snapshot(cache_root / "huggingface" / "hub", self.OLD_REPO, self.OLD_FILES)
+        marker = models_root / f"{self.OLD_DIR}.marker"
+        marker.write_text("{}", encoding="utf-8")
+        old = write_repo_dir(models_root / self.OLD_DIR, self.OLD_FILES, repo_id=self.OLD_REPO)
+        calls: list[Path] = []
+
+        self._convert(models_root, cache_root, calls=calls)
+
+        assert calls == [snapshot], "0.2.0 の hub snapshot が先 (find_legacy_dirs の順)"
+        assert snapshot.is_dir() and marker.exists() and old.is_dir()
+
+        self._remove(models_root, cache_root)
+
+        assert not snapshot.parent.parent.exists() and not marker.exists() and not old.exists()
+
+    def test_existing_destination_is_not_converted_and_the_old_copies_are_kept(self, roots):
+        """正本が既にあっても、ここでは旧版を消さない — ファイルが揃っているだけで、ロードできるとは限らない。"""
+        models_root, cache_root = roots
+        write_repo_dir(models_root / DEST, FILES, repo_id=REPO)
+        old = write_repo_dir(models_root / self.OLD_DIR, self.OLD_FILES, repo_id=self.OLD_REPO)
+        calls: list[Path] = []
+
+        def unexpected(directory: Path) -> None:
+            raise AssertionError("verify は変換した payload にだけ使う")
+
+        manifest = self._convert(models_root, cache_root, calls=calls, verify=unexpected)
+
+        assert calls == [], "正本があれば変換しない"
+        assert manifest is not None and manifest.source == "download"
+        assert ms.validate_repo_dir(old, repo_id=self.OLD_REPO) is not None
+
+    def test_unaccepted_candidates_are_left_alone(self, roots):
+        models_root, cache_root = roots
+        old = write_repo_dir(models_root / self.OLD_DIR, {"config.json": b"{}"}, repo_id=self.OLD_REPO)
+
+        assert self._convert(models_root, cache_root) is None
+        assert old.is_dir() and not (models_root / DEST).exists()
+
+    def test_failed_conversion_tries_the_next_candidate(self, roots):
+        models_root, cache_root = roots
+        snapshot = write_hub_snapshot(cache_root / "huggingface" / "hub", self.OLD_REPO, self.OLD_FILES)
+        old = write_repo_dir(models_root / self.OLD_DIR, self.OLD_FILES, repo_id=self.OLD_REPO)
+        tried: list[Path] = []
+
+        def flaky(source: Path, payload: Path) -> None:
+            tried.append(source)
+            payload.mkdir(parents=True)
+            if source == snapshot:
+                (payload / "partial").write_bytes(b"x")
+                raise RuntimeError("boom")
+            (payload / "config.json").write_bytes(b"{}")
+            (payload / "model.bin").write_bytes(b"m")
+
+        manifest = self._convert(models_root, cache_root, convert=flaky)
+
+        assert tried == [snapshot, old]
+        assert manifest is not None and manifest.source == "converted"
+        assert snapshot.is_dir() and old.is_dir()
+        assert not [p for p in (cache_root / "downloads").iterdir() if ".convert-" in p.name]
+
+    def test_every_failure_keeps_everything(self, roots):
+        models_root, cache_root = roots
+        old = write_repo_dir(models_root / self.OLD_DIR, self.OLD_FILES, repo_id=self.OLD_REPO)
+
+        def broken(source: Path, payload: Path) -> None:
+            raise RuntimeError("offline")
+
+        assert self._convert(models_root, cache_root, convert=broken) is None
+        assert old.is_dir() and not (models_root / DEST).exists()
+
+    def test_payload_missing_a_required_file_is_not_published(self, roots):
+        models_root, cache_root = roots
+        old = write_repo_dir(models_root / self.OLD_DIR, self.OLD_FILES, repo_id=self.OLD_REPO)
+
+        def incomplete(source: Path, payload: Path) -> None:
+            payload.mkdir(parents=True)
+            (payload / "config.json").write_bytes(b"{}")
+
+        assert self._convert(models_root, cache_root, convert=incomplete) is None
+        assert old.is_dir() and not (models_root / DEST).exists()
+
+    def test_payload_that_fails_verify_is_not_published(self, roots):
+        """必要ファイルが揃っていても、``verify`` を通らない payload (重みが欠けている、など) は正本にしない。"""
+        models_root, cache_root = roots
+        old = write_repo_dir(models_root / self.OLD_DIR, self.OLD_FILES, repo_id=self.OLD_REPO)
+        verified: list[tuple[Path, bool]] = []
+
+        def refuse(directory: Path) -> None:
+            verified.append((directory, (models_root / DEST).exists()))
+            raise RuntimeError("重みが足りない")
+
+        assert self._convert(models_root, cache_root, verify=refuse) is None
+        ((payload, destination_existed),) = verified
+        assert payload.parent == cache_root / "downloads" and not destination_existed, "publish の前に payload を確かめる"
+        assert not (models_root / DEST).exists(), "確かめられない payload を正本にしない"
+        assert ms.validate_repo_dir(old, repo_id=self.OLD_REPO) is not None, "旧版は無傷"
+        assert not [p for p in (cache_root / "downloads").iterdir() if ".convert-" in p.name], "payload を残さない"
+
+    def test_verify_failure_tries_the_next_candidate(self, roots):
+        models_root, cache_root = roots
+        write_hub_snapshot(cache_root / "huggingface" / "hub", self.OLD_REPO, {**self.OLD_FILES, "weights.bin": b"bad"})
+        write_repo_dir(models_root / self.OLD_DIR, self.OLD_FILES, repo_id=self.OLD_REPO)
+
+        def verify(directory: Path) -> None:
+            if (directory / "model.bin").read_bytes() == b"bad":
+                raise RuntimeError("重みが足りない")
+
+        manifest = self._convert(models_root, cache_root, verify=verify)
+
+        assert manifest is not None and manifest.source == "converted"
+        assert (models_root / DEST / "model.bin").read_bytes() == b"o" * 16, "2 つ目の候補から作った"
+
+    def test_external_cache_is_converted_by_reading_only(self, roots, external):
+        models_root, cache_root = roots
+        hub, _ = external
+        write_hub_snapshot(hub, self.OLD_REPO, self.OLD_FILES)
+        before = file_fingerprints(hub)
+
+        manifest = self._convert(models_root, cache_root)
+        self._remove(models_root, cache_root)
+
+        assert manifest is not None and manifest.source == "converted"
+        assert file_fingerprints(hub) == before, "root の外は 1 byte も変えない (ロードの後の片付けでも)"
+
+    def test_holds_the_destination_lock(self, roots):
+        models_root, cache_root = roots
+        write_repo_dir(models_root / self.OLD_DIR, self.OLD_FILES, repo_id=self.OLD_REPO)
+        seen: list[bool] = []
+
+        def probe(source: Path, payload: Path) -> None:
+            from filelock import FileLock, Timeout
+
+            lock = FileLock(str(ms.model_lock_path(cache_root / "downloads", models_root / DEST)))
+            try:
+                lock.acquire(timeout=0)
+            except Timeout:
+                seen.append(True)
+            else:
+                lock.release()
+                seen.append(False)
+            raise RuntimeError("stop")
+
+        self._convert(models_root, cache_root, convert=probe)
+
+        assert seen == [True], "download / migrate_dir と同じ lock の中で変換する"
+
+    def test_old_copies_are_kept_when_the_destination_is_missing_or_invalidated(self, roots):
+        """片付けは lock の中で正本を見直す。正本が無い / ロードに失敗して無効化された後なら、旧版を消さない
+        (次のロードで旧版から変換し直せる)。"""
+        models_root, cache_root = roots
+        old = write_repo_dir(models_root / self.OLD_DIR, self.OLD_FILES, repo_id=self.OLD_REPO)
+        snapshot = write_hub_snapshot(cache_root / "huggingface" / "hub", self.OLD_REPO, self.OLD_FILES)
+
+        self._remove(models_root, cache_root)
+
+        assert old.is_dir() and snapshot.is_dir(), "正本が無い"
+
+        write_repo_dir(models_root / DEST, FILES, repo_id=REPO)
+        ms.invalidate_manifest(models_root / DEST, reason="load failed")
+        self._remove(models_root, cache_root)
+
+        assert old.is_dir() and snapshot.is_dir(), "正本が無効化されている"
+
+        calls: list[Path] = []
+        manifest = self._convert(models_root, cache_root, calls=calls)
+
+        assert calls == [snapshot] and manifest is not None and manifest.source == "converted", "旧版から作り直せる"
+
+
+class TestConvertibleQwen3AsrLayouts:
+    """非 ``-hf`` の Qwen3-ASR (0.3.0 まで) は ``livecap-cli info`` に見える (#471)。"""
+
+    def test_old_canonical_dir_is_listed_as_legacy(self, roots):
+        models_root, cache_root = roots
+        old = write_repo_dir(models_root / "Qwen--Qwen3-ASR-1.7B", {"config.json": b"{}", "model.safetensors": b"w" * 5}, repo_id="Qwen/Qwen3-ASR-1.7B")
+        write_repo_dir(models_root / "Qwen--Qwen3-ASR-0.6B-hf", QWEN_FILES, repo_id="Qwen/Qwen3-ASR-0.6B-hf")
+
+        hits = dict(legacy.scan_legacy_layouts(models_root, cache_root))
+
+        assert hits[old] > 0
+        assert models_root / "Qwen--Qwen3-ASR-0.6B-hf" not in hits, "-hf の正本は旧配置ではない"
+
+    def test_external_non_hf_cache_is_adopted_once_the_hf_canonical_exists(self, roots, external):
+        models_root, cache_root = roots
+        hub, _ = external
+        repo_dir = write_hub_snapshot(hub, "Qwen/Qwen3-ASR-0.6B", {"config.json": b"{}", "model.safetensors": b"w" * 5}).parent.parent
+
+        (hit,) = legacy.scan_external_caches(models_root, cache_root)
+
+        assert (hit.path, hit.repo_id, hit.adopted, hit.missing) == (
+            repo_dir,
+            "Qwen/Qwen3-ASR-0.6B",
+            False,
+            ("Qwen--Qwen3-ASR-0.6B-hf",),
+        )
+
+        write_repo_dir(models_root / "Qwen--Qwen3-ASR-0.6B-hf", QWEN_FILES, repo_id="Qwen/Qwen3-ASR-0.6B-hf")
+
+        (adopted,) = legacy.scan_external_caches(models_root, cache_root)
+
+        assert adopted.adopted is True and adopted.missing == ()
+
+    def test_converted_destination_is_the_engines_hf_destination(self):
+        """変換先として宣言した正本は、``-hf`` の engine が実際に使う path / repo id / required と同じ。"""
+        from livecap_cli.engines.qwen3asr_engine import Qwen3ASREngine
+
+        for size in ("0.6B", "1.7B"):
+            engine = Qwen3ASREngine(device="cpu", model_name=f"Qwen/Qwen3-ASR-{size}-hf")
+            spec = engine._repo_dir_spec()
+            (destination,) = legacy._known_repo(f"Qwen/Qwen3-ASR-{size}").destinations
+            assert destination.resolve(f"Qwen/Qwen3-ASR-{size}") == engine._get_local_model_path(Path("R")).name
+            assert destination.manifest_repo_id(f"Qwen/Qwen3-ASR-{size}") == spec.repo_id
+            assert destination.required == spec.required
+            assert f"Qwen--Qwen3-ASR-{size}" in legacy.LEGACY_CONVERTIBLE_DIR_NAMES

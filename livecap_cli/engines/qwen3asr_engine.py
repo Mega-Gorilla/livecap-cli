@@ -17,6 +17,7 @@ from __future__ import annotations
 import importlib.util
 import logging
 import os
+import shutil
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,6 +28,13 @@ import numpy as np
 from .base_engine import BaseEngine, EngineConfidence, TranscriptionResult
 from .generation_limit import ChosenTokenLogprobs, max_new_tokens_for, stop_token_ids, stopped_at_token_limit
 from .model_memory_cache import ModelMemoryCache
+from .qwen3asr_checkpoint import (
+    CONFIG_FILES,
+    convert_checkpoint,
+    is_non_hf_checkpoint,
+    non_hf_repo_id,
+    verify_hf_weights,
+)
 from .repo_dir_engine import RepoDirModelMixin, RepoDirSpec
 from .qwen3asr_languages import QWEN_ASR_LANGUAGE_NAMES as _QWEN_ASR_LANGUAGE_NAMES
 
@@ -408,6 +416,108 @@ class Qwen3ASREngine(RepoDirModelMixin, BaseEngine):
             ignore_patterns=self.IGNORE_PATTERNS,
         )
 
+    def _reconcile_legacy_layouts(self, model_path: Path) -> None:
+        """旧配置の取り込み (:class:`RepoDirModelMixin`) のあと、非 ``-hf`` の正本を ``-hf`` の正本へ
+        変換する (#471)。重みは再ダウンロードせず、``-hf`` の repo から小さいファイル (config など、
+        :data:`~livecap_cli.engines.qwen3asr_checkpoint.CONFIG_FILES`) だけを取る。
+
+        変換の元 (:func:`~livecap_cli.engines.legacy_model_layouts.find_legacy_dirs` の順): 0.2.0 の
+        ``<cache_root>/huggingface/hub`` の snapshot、0.3.0 の正本 ``<models_root>/Qwen--Qwen3-ASR-*/``、
+        engine subdir ``<models_root>/qwen3asr/``、0.1.0 の既定 HF cache (root の外。消さない)。
+        ``-hf`` の正本が既にあれば何もしない。
+
+        変換した重みは、一覧が既知の一覧と一致する
+        (:func:`~livecap_cli.engines.qwen3asr_checkpoint.verify_hf_weights`) ときだけ正本にする。必要な
+        tensor が欠けた重みや別の大きさのモデルの重みは正本にしない (``-hf`` を download する)。
+
+        **元はここでは消さない。** ``-hf`` の正本を disk から実際にロードできた後に
+        :meth:`_remove_non_hf_copies` で消す (:meth:`_load_model_from_path`)。
+        """
+        super()._reconcile_legacy_layouts(model_path)
+        layout = self._non_hf_layout()
+        if layout is None:
+            return  # Qwen3-ASR の -hf repo ではない (利用者が model_name を変えた)
+
+        from .hf_cache import fetch_repo_dir
+        from .legacy_model_layouts import convert_legacy_dir
+
+        manager = self.model_manager
+        staging_root = layout["staging_root"]
+        # 小さいファイルの置き場。正本の download の staging (``<staging_root>/<正本の名前>/``) と
+        # 名前を分ける (fetch_repo_dir の staging は ``<staging_root>/<destination の名前>/``)
+        config_dir = staging_root / "qwen3asr-hf-config" / f"{Path(model_path).name}.config"
+        fetch_error: list[BaseException] = []
+
+        def convert(source: Path, payload: Path) -> None:
+            # convert_legacy_dir が正本の lock の中で呼ぶ。config の置き場は**この中で**作って、写して、
+            # 消す — 置き場は正本ごとに 1 つなので、lock を放した後に消すと、同じモデルを同時にロードする
+            # 別の呼び出しが写している最中に消える (PR #527 レビュー)
+            if fetch_error:
+                raise fetch_error[0]  # 取れなかったら、次の候補で取り直さない
+            try:
+                try:
+                    fetch_repo_dir(
+                        self.model_name,
+                        hub_root=manager.get_huggingface_cache_dir(),
+                        staging_root=staging_root,
+                        destination=config_dir,
+                        allow_patterns=CONFIG_FILES,
+                        required=CONFIG_FILES,
+                    )
+                except Exception as exc:  # noqa: BLE001 - convert_legacy_dir が warning にして download へ進む
+                    fetch_error.append(exc)
+                    raise
+                convert_checkpoint(source, payload, config_dir=config_dir)
+            finally:
+                shutil.rmtree(config_dir, ignore_errors=True)
+                try:
+                    config_dir.parent.rmdir()
+                except OSError:
+                    pass  # 無い、または別のモデル (0.6B / 1.7B) のロードが使っている
+
+        convert_legacy_dir(
+            model_path,
+            accepts=is_non_hf_checkpoint,
+            convert=convert,
+            verify=lambda directory: verify_hf_weights(directory, self.model_name),
+            **layout,
+        )
+
+    def _non_hf_layout(self) -> Optional[Dict[str, Any]]:
+        """非 ``-hf`` の元を探す場所 (``convert_legacy_dir`` / ``remove_converted_sources`` に共通の引数)。
+        Qwen3-ASR の ``-hf`` repo でなければ ``None``。"""
+        source_repo = non_hf_repo_id(self.model_name)
+        if source_repo is None:
+            return None
+        manager = self.model_manager
+        return {
+            "repo_id": self.model_name,
+            "source_repo_id": source_repo,
+            "models_root": manager.models_root,
+            "cache_root": manager.cache_root,
+            "staging_root": manager.get_temp_dir("downloads"),
+            "required": self.REQUIRED_FILES,
+            "engine_subdirs": ("qwen3asr",),
+            "legacy_names": (source_repo.replace("/", "--"),),
+        }
+
+    def _remove_non_hf_copies(self, model_path: Path) -> None:
+        """``-hf`` の正本を **disk から実際にロードできた後**に、root の中の非 ``-hf`` の元 (二重保持) を消す。
+
+        重みの一覧や manifest が正しくても、config / tokenizer / processor が読めるかは実ロードまで
+        分からない。元を先に消すと、そのとき戻せない (PR #527 レビュー)。片付けの失敗でロードは落とさない
+        (元は ``livecap-cli info`` に旧配置として残り、次のロードでもう一度試す)。
+        """
+        layout = self._non_hf_layout()
+        if layout is None:
+            return
+        from .legacy_model_layouts import remove_converted_sources
+
+        try:
+            remove_converted_sources(model_path, **layout)
+        except Exception as exc:  # noqa: BLE001 - 片付けの失敗でロードを落とさない
+            logger.warning(f"非 -hf の Qwen3-ASR の配置を片付けられなかった: {exc}")
+
     def _load_model_from_path(self, model_path: Path) -> Qwen3ASRBundle:
         """Step 4: モデルファイルからロード（70-90%）"""
         self.report_progress(75, f"Loading model: {self.model_name}")
@@ -457,6 +567,8 @@ class Qwen3ASREngine(RepoDirModelMixin, BaseEngine):
             # 残すと以後ダウンロード phase を永久に skip して落ち続ける。
             self._invalidate_model_dir(model_path, reason="Qwen3-ASR from_pretrained failed")
             raise
+        # processor と model を disk の正本から読めた (memory cache の hit はここを通らない)
+        self._remove_non_hf_copies(model_path)
         model.eval()
         bundle = Qwen3ASRBundle(model=model, processor=processor)
 

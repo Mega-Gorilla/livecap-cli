@@ -60,6 +60,7 @@ __all__ = [
     "publish_file",
     "quarantine",
     "read_manifest",
+    "shards_of_index",
     "validate_model_file",
     "validate_repo_dir",
     "write_manifest",
@@ -111,7 +112,7 @@ class Manifest:
     revision: Optional[str] = None
     commit_sha: Optional[str] = None
     variant: Optional[str] = None
-    source: str = "download"  # "download" | "adopted" | "migrated"
+    source: str = "download"  # "download" | "adopted" | "migrated" | "converted" (#471)
     schema_version: int = SCHEMA_VERSION
 
     def to_json(self) -> str:
@@ -311,7 +312,7 @@ def validate_model_file(path: Path) -> bool:
 SAFETENSORS_INDEX_SUFFIX = ".safetensors.index.json"
 
 
-def _shards_of_index(index_path: Path) -> Optional[Tuple[str, ...]]:
+def shards_of_index(index_path: Path) -> Optional[Tuple[str, ...]]:
     """``*.safetensors.index.json`` の ``weight_map`` が指す shard 名 (重複なし・出現順)。
 
     読めない / JSON でない / ``weight_map`` が無い / 空 / dir の外を指す名前を含む場合は
@@ -365,7 +366,7 @@ def missing_required(
     def sharded_complete(index_name: str) -> bool:
         if not present(index_name):
             return False
-        shards = _shards_of_index(directory / index_name)
+        shards = shards_of_index(directory / index_name)
         return shards is not None and all(present(shard) for shard in shards)
 
     missing: list[str] = []
