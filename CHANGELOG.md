@@ -390,7 +390,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **訂正**: 既定の `-0.40` で話し声を誤って捨てる率 (FRR) は、Phase 2 の話し声 699 件で 3.86% (きれいな音声 449 件では 2.90%)。5.4% は、F1 が最大になるが採用しなかった `-0.37` の値だった ([Phase 2 report](docs/research/calibration-japan-engines-phase2-2026-07.md) §2.1.1)
 - **追加**: 以前の既定 `-0.20` の値を Phase 2 report §2.1.5 に載せた。同じ corpus で 42.49% (きれいな音声では 43.65%)。これまで report の表には無く、当時の sweep の生の JSON にだけあった (出典の file と SHA-256 を §2.1.5 に書いた)。したがって比較は「Phase 2 の同じ corpus で 42.49% → 3.86%」になる
-- **対象**: `FilterConfig` の docstring とコメント (`livecap_cli/transcription/confidence_filter.py`)、[`docs/reference/api.md`](docs/reference/api.md)、[`docs/audio-filter-reference.md`](docs/audio-filter-reference.md)、Phase 2 report、この CHANGELOG の 0.1.0 の節 (gate を engine ごとに満たせる段階で選んだこと、Qwen3-ASR は SNR 10 dB で 6% のため relaxed_C だったことも書き足した)
+- **訂正 (0.1.0 の節の記述)**: 0.1.0 の「Confidence filter 既定閾値を Phase 2 report 反映で更新」は、ReazonSpeech を「42.5% を 5.4% に改善」と書いているが、正しくは上のとおり 42.49% → 3.86%。また「全 engine で Pareto gate を実測 evidence に基づき採用」は、全 engine が同じ gate を満たしたように読めるが、gate は engine ごとに満たせる段階で選んだ (ReazonSpeech と WhisperS2T は relaxed_B、Parakeet_ja は strict、Qwen3-ASR は SNR 10 dB で 6% のため relaxed_C)。リリース済みの節は書き換えない決まり (`AGENTS.md`) なので、訂正はここに書く
+- **対象**: `FilterConfig` の docstring とコメント (`livecap_cli/transcription/confidence_filter.py`)、[`docs/reference/api.md`](docs/reference/api.md)、[`docs/audio-filter-reference.md`](docs/audio-filter-reference.md)、[Phase 2 report](docs/research/calibration-japan-engines-phase2-2026-07.md) §2.1.5
 - 実行時の動作は変わらない (既定の閾値は `-0.40` のまま)
 
 #### 開発: Claude Code のセッションを git worktree で並べて動かす手順を追加
@@ -1492,12 +1493,12 @@ uv run python -m benchmarks.confidence_calibration.parse_observe \
 
 #### Confidence filter 既定閾値を Phase 2 report 反映で更新 (Issue [#334] PR-4)
 
-[Phase 2 report](docs/research/calibration-japan-engines-phase2-2026-07.md) で Layer 2 (ESC-50/MUSAN hard negative) + Layer 3 (SNR-mixed noisy_speech) 込みの augmented corpus 1375 sample を用いて 5 engine を再 calibration した結果、 **Pareto gate 「`clean_frr ≤ 3%` かつ `noisy_frr(SNR≥5) ≤ 5%` かつ known probe reject」適用値** を新 default として採用。 [Issue #334](https://github.com/Mega-Gorilla/livecap-cli/issues/334) audit の **main deliverable**。 主要効果: **ReazonSpeech の FRR が、 Phase 2 の同じ corpus (話し声 699 件) で、 旧 default `-0.2` の 42.49% から新 default `-0.40` の 3.86% に下がった** (Phase 2 report §2.1.4・§2.1.5。 2026-12 訂正、 下の行を参照)。 Pareto gate は engine ごとに満たせる段階で選んだ (ReazonSpeech と WhisperS2T は relaxed_B、 Parakeet_ja は strict、 Qwen3-ASR は SNR 10 dB で 6% のため relaxed_C。 2026-12 訂正: 以前は全 engine が同じ gate を満たしたように読める書き方だった)。
+[Phase 2 report](docs/research/calibration-japan-engines-phase2-2026-07.md) で Layer 2 (ESC-50/MUSAN hard negative) + Layer 3 (SNR-mixed noisy_speech) 込みの augmented corpus 1375 sample を用いて 5 engine を再 calibration した結果、 **Pareto gate 「`clean_frr ≤ 3%` かつ `noisy_frr(SNR≥5) ≤ 5%` かつ known probe reject」適用値** を新 default として採用。 [Issue #334](https://github.com/Mega-Gorilla/livecap-cli/issues/334) audit の **main deliverable**。 主要効果: **ReazonSpeech で現 default `-0.2` の FRR 42.5% 実害を新 default `-0.40` で 5.4% に改善** (Phase 2 report §2.1 実測)。 全 engine で Pareto gate を実測 evidence に基づき採用。
 
 - **`livecap_cli/transcription/confidence_filter.py:FilterConfig` の default 4 値を Phase 2 recommended に変更**:
   - `no_speech_threshold`: `0.5 → 0.71` (WhisperS2T、 Pareto relaxed_B、 Whisper 公式 0.6 近傍、 Phase 2 report §2.3)
   - `token_conf_threshold`: `0.005 → 0.001` (Parakeet_ja Pareto strict pass、 F1=0.961、 false reject 39→11 = 72% 削減 with non_speech recall 97.9%→94.1% の trade-off、 Phase 2 report §2.4、 collateral: Parakeet_en / Canary にも適用、 いずれも speech margin 十分)
-  - `avg_logprob_thresholds["reazonspeech"]`: `-0.2 → -0.40` (Pareto relaxed_B。 Phase 2 の同じ corpus (話し声 699 件) で、 旧 default -0.20 の FRR 42.49% が 3.86% (clean 2.90%) に下がった、 Phase 2 report §2.1.4・§2.1.5。 **2026-12 訂正**: 以前はここに「5.4% に改善」と書いていたが、 5.4% は採用しなかった `-0.37` の値)
+  - `avg_logprob_thresholds["reazonspeech"]`: `-0.2 → -0.40` (Pareto relaxed_B、 現 default -0.20 の FRR 42.5% 実害を 5.4% に改善、 Phase 2 report §2.1)
   - `avg_logprob_thresholds["qwen3-asr"]`: `-0.3 → -0.42` (Pareto relaxed_C、 JA/EN 両方に適用、 EN は Phase 1 probe で safety verify 済、 Phase 2 report §2.2、 SNR 10 borderline は Layer 4 で再確認予定)
   - `avg_logprob_threshold`: **不変** (`-1.0`、 Voxtral 用 global fallback として維持)
 
