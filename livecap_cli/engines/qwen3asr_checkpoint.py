@@ -283,13 +283,13 @@ def _read_weights(directory: Path) -> Tuple[List[_Shard], Dict[str, Tuple[_Shard
     * 各 shard の header (:func:`_read_shard`)、同じ名前の tensor が 2 つ無いこと
     * 分割形式では、index の ``weight_map`` が shard の中身と一致すること
     """
-    roots = [directory.resolve()]
+    roots: Tuple[Path, ...] = (directory.resolve(),)
     if directory.parent.name == "snapshots":
-        roots.append((directory.parent.parent / "blobs").resolve())
+        roots += ((directory.parent.parent / "blobs").resolve(),)
     index = directory / _INDEX_NAME
     weight_map: Optional[Dict[str, str]] = None
     if index.is_file():
-        real_index = _weight_path(directory, _INDEX_NAME, tuple(roots))  # index 自身も shard と同じ場所の規則
+        real_index = _weight_path(directory, _INDEX_NAME, roots)  # index 自身も shard と同じ場所の規則
         names = shards_of_index(real_index)
         if names is None:
             raise CheckpointConversionError(f"index が読めないか、dir の外を指している: {index}")
@@ -299,7 +299,7 @@ def _read_weights(directory: Path) -> Tuple[List[_Shard], Dict[str, Tuple[_Shard
     else:
         raise CheckpointConversionError(f"重みが無い: {directory}")
 
-    shards = [_read_shard(name, _weight_path(directory, name, tuple(roots))) for name in sorted(names)]
+    shards = [_read_shard(name, _weight_path(directory, name, roots)) for name in sorted(names)]
     located: Dict[str, Tuple[_Shard, _Tensor]] = {}
     for shard in shards:
         for t in shard.tensors:

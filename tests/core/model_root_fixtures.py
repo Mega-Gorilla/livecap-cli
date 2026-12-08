@@ -30,6 +30,7 @@ import hashlib
 import io
 import json
 import os
+import struct
 import tarfile
 import types
 from pathlib import Path
@@ -111,8 +112,6 @@ def safetensors_bytes(tensors: dict) -> bytes:
 
     data は ``tensors`` の順に詰め、header は 8 byte 境界まで空白で埋める (safetensors の仕様)。
     """
-    import struct
-
     header: dict = {"__metadata__": {"format": "pt"}}
     offset = 0
     for name, (dtype, shape, data) in tensors.items():
@@ -156,17 +155,23 @@ def non_hf_qwen3asr_files(*, lm_head: bytes | None = None, weights: dict | None 
     }
 
 
-def hf_qwen3asr_weights() -> bytes:
-    """:func:`non_hf_qwen3asr_files` の重みを ``-hf`` の形式へ変換したもの (``model.safetensors`` の byte 列)。
+def hf_qwen3asr_tensors() -> dict:
+    """:func:`non_hf_qwen3asr_weights` を ``-hf`` の形式にしたもの (:func:`safetensors_bytes` に渡す形)。
 
-    ``-hf`` の正本を「重みが model として使える」形で置くテスト用。名前の付け替えは本体の
-    :func:`qwen3asr_checkpoint.hf_weight_name` と同じ表で行う (出力層は ``-hf`` では持たない)。
+    名前の付け替えは本体の :func:`qwen3asr_checkpoint.hf_weight_name` と同じ表で行う (出力層は ``-hf`` では
+    持たない)。
     """
     from livecap_cli.engines.qwen3asr_checkpoint import hf_weight_name
 
-    return safetensors_bytes(
-        {hf_weight_name(name): spec for name, spec in non_hf_qwen3asr_weights().items() if name != "thinker.lm_head.weight"}
-    )
+    return {hf_weight_name(name): spec for name, spec in non_hf_qwen3asr_weights().items() if name != "thinker.lm_head.weight"}
+
+
+def hf_qwen3asr_weights() -> bytes:
+    """:func:`non_hf_qwen3asr_files` の重みを ``-hf`` の形式へ変換したもの (``model.safetensors`` の byte 列)。
+
+    ``-hf`` の正本を「重みが model として使える」形で置くテスト用。
+    """
+    return safetensors_bytes(hf_qwen3asr_tensors())
 
 
 def use_fixture_qwen3asr_weights(monkeypatch, tmp_path: Path, *repo_ids: str) -> None:
@@ -183,8 +188,6 @@ def use_fixture_qwen3asr_weights(monkeypatch, tmp_path: Path, *repo_ids: str) ->
 
 
 def struct_floats(*values: float) -> bytes:
-    import struct
-
     return struct.pack(f"<{len(values)}f", *values)
 
 

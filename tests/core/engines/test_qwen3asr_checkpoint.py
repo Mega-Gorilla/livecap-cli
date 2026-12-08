@@ -29,6 +29,7 @@ import pytest
 from livecap_cli.engines import qwen3asr_checkpoint as ck
 from tests.core.model_root_fixtures import (
     NON_HF_QWEN3ASR_CONFIG,
+    hf_qwen3asr_tensors,
     hf_qwen3asr_weights,
     non_hf_qwen3asr_files,
     non_hf_qwen3asr_weights,
@@ -367,9 +368,6 @@ class TestWeightInventory:
     def _hf_dir(self, tmp_path: Path, tensors: dict) -> Path:
         return _write(tmp_path / "hf", {"model.safetensors": safetensors_bytes(tensors)})
 
-    def _hf_tensors(self) -> dict:
-        return {ck.hf_weight_name(n): spec for n, spec in non_hf_qwen3asr_weights().items() if n != "thinker.lm_head.weight"}
-
     def test_converted_weights_pass(self, tmp_path):
         source = _write(tmp_path / "old", non_hf_qwen3asr_files())
         ck.convert_weights(source, tmp_path / "out")
@@ -378,7 +376,7 @@ class TestWeightInventory:
 
     def test_inventory_does_not_depend_on_how_the_weights_are_split(self, tmp_path):
         """公式の 1.7B の ``-hf`` は 1 ファイル、非 ``-hf`` を変換した 1.7B は 2 分割。同じ一覧なら同じ指紋。"""
-        tensors = list(self._hf_tensors().items())
+        tensors = list(hf_qwen3asr_tensors().items())
         shards = {"s1.safetensors": dict(tensors[:3]), "s2.safetensors": dict(tensors[3:])}
         weight_map = {name: shard for shard, part in shards.items() for name in part}
         sharded = _write(
@@ -394,26 +392,26 @@ class TestWeightInventory:
 
     def test_missing_tensor_is_refused(self, tmp_path):
         """レビューの再現: 埋め込みだけを持つ、形式上は正しい safetensors。"""
-        embed = {"model.language_model.embed_tokens.weight": self._hf_tensors()["model.language_model.embed_tokens.weight"]}
+        embed = {"model.language_model.embed_tokens.weight": hf_qwen3asr_tensors()["model.language_model.embed_tokens.weight"]}
 
         with pytest.raises(ck.CheckpointConversionError, match="一致しない"):
             ck.verify_hf_weights(self._hf_dir(tmp_path, embed), self.REPO)
 
     def test_extra_tensor_is_refused(self, tmp_path):
-        tensors = {**self._hf_tensors(), "model.language_model.layers.1.extra.weight": ("F32", (1,), struct_floats(1.0))}
+        tensors = {**hf_qwen3asr_tensors(), "model.language_model.layers.1.extra.weight": ("F32", (1,), struct_floats(1.0))}
 
         with pytest.raises(ck.CheckpointConversionError, match="一致しない"):
             ck.verify_hf_weights(self._hf_dir(tmp_path, tensors), self.REPO)
 
     def test_another_model_size_is_refused(self, tmp_path):
         """名前が同じでも shape が違う (0.6B の dir に 1.7B の重み、など)。"""
-        tensors = {**self._hf_tensors(), "model.language_model.norm.weight": ("F32", (2,), struct_floats(9.0, 9.0))}
+        tensors = {**hf_qwen3asr_tensors(), "model.language_model.norm.weight": ("F32", (2,), struct_floats(9.0, 9.0))}
 
         with pytest.raises(ck.CheckpointConversionError, match="一致しない"):
             ck.verify_hf_weights(self._hf_dir(tmp_path, tensors), self.REPO)
 
     def test_another_dtype_is_refused(self, tmp_path):
-        tensors = {**self._hf_tensors(), "model.language_model.norm.weight": ("I32", (1,), b"\x00" * 4)}
+        tensors = {**hf_qwen3asr_tensors(), "model.language_model.norm.weight": ("I32", (1,), b"\x00" * 4)}
 
         with pytest.raises(ck.CheckpointConversionError, match="一致しない"):
             ck.verify_hf_weights(self._hf_dir(tmp_path, tensors), self.REPO)
@@ -424,7 +422,7 @@ class TestWeightInventory:
 
     def test_unknown_repo_is_refused(self, tmp_path):
         with pytest.raises(ck.CheckpointConversionError, match="知らない"):
-            ck.verify_hf_weights(self._hf_dir(tmp_path, self._hf_tensors()), "Qwen/Qwen3-ASR-9B-hf")
+            ck.verify_hf_weights(self._hf_dir(tmp_path, hf_qwen3asr_tensors()), "Qwen/Qwen3-ASR-9B-hf")
 
 
 class TestKnownWeights:

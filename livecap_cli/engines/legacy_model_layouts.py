@@ -535,6 +535,10 @@ def convert_legacy_dir(
     cache_root = Path(cache_root)
     staging_root = Path(staging_root)
     with model_lock(staging_root, destination):
+        manifest = validate_repo_dir(destination, repo_id=repo_id, required=required)
+        if manifest is not None:
+            return manifest
+
         candidates = find_legacy_dirs(
             repo_id=source_repo_id,
             models_root=models_root,
@@ -543,10 +547,6 @@ def convert_legacy_dir(
             engine_subdirs=engine_subdirs,
             legacy_names=legacy_names,
         )
-        manifest = validate_repo_dir(destination, repo_id=repo_id, required=required)
-        if manifest is not None:
-            return manifest
-
         for candidate in candidates:
             if not accepts(candidate.source):
                 logger.info(f"変換できる形式ではない (skip): {candidate.source}")

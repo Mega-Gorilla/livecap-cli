@@ -17,6 +17,7 @@ from __future__ import annotations
 import importlib.util
 import logging
 import os
+import shutil
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -436,8 +437,6 @@ class Qwen3ASREngine(RepoDirModelMixin, BaseEngine):
         layout = self._non_hf_layout()
         if layout is None:
             return  # Qwen3-ASR の -hf repo ではない (利用者が model_name を変えた)
-
-        import shutil
 
         from .hf_cache import fetch_repo_dir
         from .legacy_model_layouts import convert_legacy_dir

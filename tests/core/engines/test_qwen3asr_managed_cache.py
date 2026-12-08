@@ -54,6 +54,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from livecap_cli.engines import model_store as ms
+from livecap_cli.engines import qwen3asr_checkpoint as ck
 from livecap_cli.engines.model_memory_cache import ModelMemoryCache
 from livecap_cli.resources import _reset_resources_for_tests
 from tests.core.model_root_fixtures import (
@@ -63,6 +64,7 @@ from tests.core.model_root_fixtures import (
     non_hf_qwen3asr_files,
     non_hf_qwen3asr_weights,
     sharded_safetensors,
+    struct_floats,
     use_fixture_qwen3asr_weights,
     write_hub_snapshot,
     write_repo_dir,
@@ -264,14 +266,8 @@ NON_HF_REPO = "Qwen/Qwen3-ASR-0.6B"
 NON_HF_DIR = "Qwen--Qwen3-ASR-0.6B"
 
 
-def _real_known_weights() -> dict:
-    from livecap_cli.engines.qwen3asr_checkpoint import KNOWN_WEIGHTS
-
-    return dict(KNOWN_WEIGHTS)
-
-
 #: 差し替える前の、本物の既知の重みの一覧 (import 時点の値)
-REAL_KNOWN_WEIGHTS = _real_known_weights()
+REAL_KNOWN_WEIGHTS = dict(ck.KNOWN_WEIGHTS)
 
 
 class _ConfigFetchFails(FakeSnapshotDownloadLocalDir):
@@ -441,8 +437,6 @@ class TestNonHfConversion:
         assert ms.validate_repo_dir(previous, repo_id=NON_HF_REPO) is not None, "元は無傷"
 
     def test_weights_of_another_model_size_are_not_published(self, managed):
-        from tests.core.model_root_fixtures import struct_floats
-
         other_size = {**non_hf_qwen3asr_weights(), "thinker.model.norm.weight": ("F32", (2,), struct_floats(9.0, 9.0))}
         write_repo_dir(managed.models_root / NON_HF_DIR, non_hf_qwen3asr_files(weights=other_size), repo_id=NON_HF_REPO)
         fake = _fake()
@@ -454,8 +448,6 @@ class TestNonHfConversion:
 
     def test_fixture_weights_are_not_converted_against_the_real_inventory(self, managed, monkeypatch):
         """差し替えない本物の一覧 (0.6B は 611 tensor) では、fixture の小さな重みは変換されない。"""
-        from livecap_cli.engines import qwen3asr_checkpoint as ck
-
         monkeypatch.setitem(ck.KNOWN_WEIGHTS, REPO_ID, REAL_KNOWN_WEIGHTS[REPO_ID])
         assert ck.KNOWN_WEIGHTS[REPO_ID].tensors == 611
         write_repo_dir(managed.models_root / NON_HF_DIR, non_hf_qwen3asr_files(), repo_id=NON_HF_REPO)
@@ -505,8 +497,6 @@ class TestNonHfConversion:
         assert not previous.exists() and not snapshot.exists(), "download した -hf をロードできたので二重保持を消す"
 
     def test_untied_lm_head_falls_back_to_download(self, managed):
-        from tests.core.model_root_fixtures import struct_floats
-
         files = non_hf_qwen3asr_files(lm_head=struct_floats(1.0, 2.0, 3.0, 5.0))
         write_repo_dir(managed.models_root / NON_HF_DIR, files, repo_id=NON_HF_REPO)
         fake = _fake()
