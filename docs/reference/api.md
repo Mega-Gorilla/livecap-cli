@@ -531,7 +531,7 @@ def set_callbacks(
 | 引数 | 型 | 説明 |
 |---|---|---|
 | `on_result` | `Optional[Callable[[TranscriptionResult], None]]` | 確定結果のコールバック |
-| `on_interim` | `Optional[Callable[[InterimResult], None]]` | 中間結果のコールバック |
+| `on_interim` | `Optional[Callable[[InterimResult], None]]` | 中間結果のコールバック。中間結果はこれでだけ受け取れる (`get_result()` の queue には積まない)。**登録したときだけ**中間結果の ASR を動かす (sync / async とも、Issue [#360]) |
 | `on_translation_status` | `Optional[Callable[[TranslationStatusEvent], None]]` | 翻訳エンジンが壊れた / 直ったときに発火 (Issue [#402])。**segment ごとには呼ばれない** — 状態が変わったときだけ 1 回。個々の字幕が原文のままである理由は `TranscriptionResult.translation_state` を見ること。callback の例外は捕捉され、文字起こしは継続する。 |
 | `on_utterance_settled` | `Optional[Callable[[UtteranceSettledEvent], None]]` | 1 論理 utterance の処理確定 (emit/drop どちらでも) を観測する hook (Issue [#332])。Interim 字幕を出した後の silent drop で consumer 側 state が残置する architectural gap の根治に使用。 |
 

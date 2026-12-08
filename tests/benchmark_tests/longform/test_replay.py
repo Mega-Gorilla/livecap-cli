@@ -341,6 +341,37 @@ def test_replay_measures_from_the_end_of_each_reference_utterance(tmp_path: Path
     assert summary["total"]["utterances"]["clear"]["matched_at_end"] == 1
 
 
+def test_silence_wait_is_in_the_main_value_but_not_in_the_diagnostic(tmp_path: Path, realtime_parts) -> None:
+    """VAD が区間を閉じるまでの無音の待ち (``min_silence_ms``) は、発話の終わりから測る主の値には入り、VAD の区間の
+    終わり (区間を閉じた時刻) から測る診断の値には入らない (PR #526 F3)。summary.md の説明はこれに合わせてある。"""
+    audio_dir = tmp_path / "audio"
+    audio_dir.mkdir()
+    duration = _tone_and_silence(
+        audio_dir / "S99.wav", [("tone", 1.0), ("silence", 2.0), ("tone", 1.0), ("silence", 2.0), ("tone", 1.0)]
+    )
+    session = _session(
+        [(0.0, 1.0, "P01", "yes"), (3.0, 4.0, "P02", "the budget is final"), (6.0, 7.0, "P01", "thank you all")],
+        duration,
+    )
+    clock = realtime_parts.clock
+    main, diagnostic = {}, {}
+    for silence_ms in (300, 1000):
+        realtime_parts.engine.calls = 0
+        spec = EngineSpec.parse("qwen3asr", min_silence_ms=silence_ms)
+        replay_videos(
+            spec, [session], dataset=DIPCO, audio_dir=audio_dir, out_dir=tmp_path / "out", device="cpu",
+            clock=clock, sleep=clock.sleep,
+        )
+        summary = summarize_replay(tmp_path / "out" / spec.label, [session])
+        main[silence_ms] = summary["total"]["utterances"]["clear"]["latency_sec"]["p50"]
+        diagnostic[silence_ms] = summary["total"]["asr_since_segment_end_sec"]["p50"]
+
+    assert main[1000] - main[300] == pytest.approx(0.7, abs=0.15), "無音の待ちが延びた分だけ、主の値は遅れる"
+    assert diagnostic[1000] == pytest.approx(diagnostic[300], abs=0.15), "診断の値は区間を閉じた時刻から測る"
+    md = (tmp_path / "out" / spec.label / "replay" / "summary.md").read_text(encoding="utf-8")
+    assert "起点より前なので実時間の値にも推定にも入らない" in md
+
+
 def _file_record(spans: list[list], process_secs: list[float], **fields) -> dict:
     """ファイルで書き起こした記録 (区間ごとの処理の時間つき)。``fields`` で設定・音声・環境などを足す。"""
     confidence = {
