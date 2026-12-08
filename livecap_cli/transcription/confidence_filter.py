@@ -141,10 +141,9 @@ class FilterConfig:
 
             **Default entries** ([#334] PR-4 で Phase 2 report §4.1 Pareto 値に更新):
 
-            - ``reazonspeech``: ``-0.40`` (Phase 2 §2.1 Pareto relaxed_B、 Phase 2
-              の話し声 699 件で FRR 3.86% / clean 2.90%。 旧 PR-A.5.1 default
-              ``-0.2`` は Phase 1 の clean 449 件で FRR 42.5% — corpus が違うので
-              同じ条件の比較ではない)
+            - ``reazonspeech``: ``-0.40`` (Phase 2 §2.1 Pareto relaxed_B。 Phase 2
+              の話し声 699 件で、 旧 PR-A.5.1 default ``-0.2`` の FRR 42.49% が
+              3.86% (clean 2.90%) に下がった。 ``-0.2`` の値は §2.1.5)
             - ``qwen3-asr``: ``-0.42`` (Phase 2 §2.2 Pareto relaxed_C、 JA/EN 両方
               に単一 dict key で適用、 旧 PR-A.5.2 default ``-0.3`` から変更)
 
@@ -185,9 +184,8 @@ class FilterConfig:
     avg_logprob_thresholds: Dict[str, float] = field(default_factory=lambda: {
         # ReazonSpeech: Phase 2 report ([#334] PR-4) §2.1 Pareto relaxed_B
         # (clean 2.9%、 SNR≥5 全て ≤ 4%、 F1=0.929)、 int8/float32 完全同一。
-        # 旧 default -0.2 (PR-A.5.1 [#317] smoke verify 2026-06-11) は、 Phase 1
-        # (clean 449 件) で FRR 42.5%。 新 default -0.40 は Phase 2 (話し声 699 件)
-        # で FRR 3.86%。 corpus が違うので、 同じ条件の比較ではない。
+        # 旧 default -0.2 (PR-A.5.1 [#317] smoke verify 2026-06-11) は、 Phase 2 の
+        # 同じ corpus (話し声 699 件) で FRR 42.49%、 新 default -0.40 で 3.86% (§2.1.5)。
         "reazonspeech": -0.40,
         # Qwen3-ASR: Phase 2 report ([#334] PR-4) §2.2 Pareto relaxed_C
         # (JA clean 2.23%、 F1=0.955、 SNR 10 dB borderline 6%)。 SNR 10 dB は
