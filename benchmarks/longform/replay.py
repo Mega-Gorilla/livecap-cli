@@ -3,11 +3,18 @@
 **CLI の ``livecap-cli transcribe --realtime --mic <id>`` と同じ部品で流す。** マイクの代わりに、音声ファイルを
 時計に合わせて 100 ms ずつ渡す (:class:`ClockedFileSource`)。処理が音声より遅れたときは、マイクの待ち行列と
 同じく、溜まった分をすぐ渡す。部品 (``StreamTranscriber``、preset の VAD、EnergyGate、confidence filter、短い結果の
-結合) と引数の既定値は CLI と同じ (:func:`.runner.build_transcribe_args`)。途中結果は作らない: CLI の realtime は
-途中結果を受け取らない (``on_interim`` を登録しない) ので、#360 から途中結果の ASR は動かない。ASR は確定の区間の分
-だけで、**途中結果を出す使い方 (GUI など ``on_interim`` を登録する) の負荷は測らない**。#360 より前のコード (#525) で
-流した記録は途中結果の ASR を含むので、記録の ``code`` が違うものとは比べない。測れるのは、確定した字幕を呼び出し側が
-受け取るまで。マイクの取り込みと、画面 (GUI・OBS) に出すまでの遅れは入らない。
+結合) と引数の既定値は CLI と同じ (:func:`.runner.build_transcribe_args`)。既定では途中結果を作らない: CLI の realtime
+は途中結果を受け取らない (``on_interim`` を登録しない) ので、#360 から途中結果の ASR は動かず、ASR は確定の区間の分
+だけになる。#360 より前のコード (#525) で流した記録は途中結果の ASR を含むので、記録の ``code`` が違うものとは
+比べない。測れるのは、確定した字幕を呼び出し側が受け取るまで。マイクの取り込みと、画面 (GUI・OBS) に出すまでの遅れは
+入らない。
+
+**途中結果あり** (``interim=True``、CLI の ``--interim``、#528): GUI と同じく ``on_interim`` を登録して流し、途中結果を
+受け取る使い方の負荷を測る。記録は ``<out_dir>/<label>/replay-interim/`` に分ける (途中結果なしの ``replay/`` と並べて
+比べる)。engine に渡された音声を、VAD が返した区間と照らし (:class:`_RecordingVAD`)、ASR の回数と時間を確定と途中結果
+に分けて残す。受け取った途中結果は、受け取った時刻と区間の時刻だけを残す (文は残さない)。途中結果の遅れは、途中結果の
+区間の終わり (VAD が途中結果の区間を渡した時刻) から受け取るまで。途中結果は確定の区切りに影響しないはずなので、同じ
+条件で途中結果なしで流した記録と、確定した区間の時刻を照らす (:func:`_finals_check`)。
 
 **主の値: 参照発話区間の終わり → 確定字幕の出力** (正解に発話ごとの時刻があるデータだけ。今は DiPCo)。
 正解の発話ごとに、最後の語 (正規化して最大 3 語) の並びを、時刻の窓の中の確定字幕から探し (:func:`match_utterances`)、
@@ -38,10 +45,11 @@
 :func:`.report._asr_waits`) を並べる。照らせなければ出さず、理由を出す。処理が音声に追いつかず、録り終えた音声を渡すのが
 遅れた最大の秒数。
 
-出力: ``<out_dir>/<label>/replay/<audio_id>.json`` (時刻と照合の結果) と ``summary.json`` / ``summary.md``。測った
-コード (git の commit)、音声の SHA-256、engine、結果に効く設定 (ファイルの書き起こしと同じ ``settings_id``。使った VAD の
-設定を含む)、測った環境 (``timing_env``。ASR を動かした装置を含む) を残す。音声ごとに環境・コード・設定のどれかが違えば、
-全体の値は出さず、音声ごとの行だけを出す。
+出力: ``<out_dir>/<label>/replay/<audio_id>.json`` (時刻と照合の結果。途中結果ありは ``replay-interim/``) と
+``summary.json`` / ``summary.md``。測ったコード (git の commit)、音声の SHA-256、engine、結果に効く設定 (ファイルの
+書き起こしと同じ ``settings_id``。使った VAD の設定を含む)、測った環境 (``timing_env``。ASR を動かした装置を含む)、
+途中結果の有無 (``interim``) を残す。音声ごとに環境・コード・設定・途中結果の有無のどれかが違えば、全体の値は出さず、
+音声ごとの行だけを出す。
 """
 
 from __future__ import annotations
@@ -84,6 +92,7 @@ if TYPE_CHECKING:
     from livecap_cli.engines.base_engine import BaseEngine
     from livecap_cli.engines.base_engine import TranscriptionResult as EngineOutput
     from livecap_cli.transcription.result import TranscriptionResult
+    from livecap_cli.vad import VADSegment
 
     from .datasets import LongformDataset
 
@@ -93,6 +102,7 @@ __all__ = [
     "Reference",
     "match_utterances",
     "reference_utterances",
+    "replay_dir",
     "replay_videos",
     "summarize_replay",
 ]
@@ -212,23 +222,69 @@ class _RecordingCoalescer(ResultCoalescer):
         return super().push(result, now)
 
 
-class _TimedEngine:
-    """engine の ``transcribe`` の始めと終わりの時刻と、渡された音声の長さを残す。
+class _RecordingVAD:
+    """VAD が返した区間を、次に区間を返すまで覚える。engine に渡された音声が、どの区間 (確定か途中結果か) のものかを引く。
 
-    CLI と同じく ``on_interim`` を登録しないので、呼ばれるのは確定の区間の ASR だけ (#360)。
+    ``StreamTranscriber`` は、VAD が返した区間の音声 (``segment.audio``) をそのまま engine に渡す。同じ配列かで照らす
+    (長さで照らすと、同じ長さの確定と途中結果を取り違えうる)。区間の作り方は変えず、ほかは VAD そのものに渡す。
     """
 
-    def __init__(self, engine: BaseEngine, clock: Callable[[], float]) -> None:
+    def __init__(self, vad: Any) -> None:
+        self._vad = vad
+        self._segments: dict[int, VADSegment] = {}
+
+    def process_chunk(self, audio: np.ndarray, sample_rate: int = 16000) -> list[VADSegment]:
+        segments = self._vad.process_chunk(audio, sample_rate)
+        self._segments = {id(s.audio): s for s in segments}
+        return segments
+
+    def finalize(self) -> VADSegment | None:
+        segment = self._vad.finalize()
+        self._segments = {} if segment is None else {id(segment.audio): segment}
+        return segment
+
+    def segment_of(self, audio: np.ndarray) -> VADSegment | None:
+        """``audio`` を音声に持つ、いちばん新しく返した区間。無ければ ``None``。"""
+        segment = self._segments.get(id(audio))
+        return segment if segment is not None and segment.audio is audio else None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._vad, name)
+
+
+class _TimedEngine:
+    """engine の ``transcribe`` の始めと終わりの時刻と、渡された音声の長さを、確定と途中結果に分けて残す。
+
+    途中結果なし (CLI と同じく ``on_interim`` を登録しない) なら、呼ばれるのは確定の区間の ASR だけ (#360)。
+    """
+
+    def __init__(
+        self, engine: BaseEngine, clock: Callable[[], float], segment_of: Callable[[np.ndarray], VADSegment | None]
+    ) -> None:
         self._engine = engine
         self._clock = clock
+        self._segment_of = segment_of
+        #: 確定の区間の ASR: (始めの時刻, 終わりの時刻, 渡した音声の秒)
         self.calls: list[tuple[float, float, float]] = []
+        #: 途中結果の区間の ASR (同じ形)
+        self.interim_calls: list[tuple[float, float, float]] = []
+        #: いちばん新しい ASR の区間 (始め, 終わり)。途中結果を受け取ったとき、その区間を引く
+        self.last_span: tuple[float, float] = (0.0, 0.0)
+        #: VAD が返した区間と照らせなかった ASR の回数 (流し終えてから止める。engine の例外は製品が握りつぶすため)
+        self.unmatched = 0
 
     def transcribe(self, audio: np.ndarray, sample_rate: int) -> EngineOutput:
+        segment = self._segment_of(audio)
+        if segment is None:
+            self.unmatched += 1
+            return self._engine.transcribe(audio, sample_rate)
+        self.last_span = (float(segment.start_time), float(segment.end_time))
+        calls = self.calls if segment.is_final else self.interim_calls
         started = self._clock()
         try:
             return self._engine.transcribe(audio, sample_rate)
         finally:
-            self.calls.append((started, self._clock(), len(audio) / sample_rate))
+            calls.append((started, self._clock(), len(audio) / sample_rate))
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._engine, name)
@@ -379,6 +435,11 @@ def _rounded(row: Iterable[Any]) -> list[Any]:
     return [round(v, 4) if isinstance(v, float) else v for v in row]
 
 
+def replay_dir(run_dir: Path, interim: bool = False) -> Path:
+    """実時間で流した記録の置き場。途中結果ありは ``replay-interim/`` に分ける (途中結果なしの ``replay/`` と比べる)。"""
+    return run_dir / ("replay-interim" if interim else "replay")
+
+
 def replay_videos(
     spec: EngineSpec,
     videos: Sequence[LongformRecording],
@@ -388,16 +449,19 @@ def replay_videos(
     out_dir: Path,
     device: str = "auto",
     chunk_ms: int = 100,
+    interim: bool = False,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Path:
     """音声を 1 本ずつ実時間で流し、``<out_dir>/<label>/replay/<audio_id>.json`` に時刻と照合の結果を残す。保存先を返す。
 
+    ``interim`` を真にすると、GUI と同じく途中結果を受け取って流し、``replay-interim/`` に書く (:func:`replay_dir`)。
     ``clock`` / ``sleep`` はテストで時計を差し替えるためのもの。
 
     Raises:
         FileNotFoundError: 音声が無い (``dataset.prepare_command`` で取る)
         ValueError: 音声が書き起こしに渡す形でないか長さが一覧と合わない。または、CLI の realtime の既定に無い部品を使う設定
+        RuntimeError: engine に、VAD が返した区間ではない音声が渡された (確定と途中結果を分けられない)
     """
     import soundfile as sf
 
@@ -420,7 +484,7 @@ def replay_videos(
     args = build_transcribe_args(spec, device=device, language=dataset.language)
     _check_supported(args)
     vad_changes = _vad_changes(spec)
-    dest = out_dir / spec.label / "replay"
+    dest = replay_dir(out_dir / spec.label, interim)
     dest.mkdir(parents=True, exist_ok=True)
     code = _code_version()
     engine = cli._load_engine(args)
@@ -438,25 +502,35 @@ def replay_videos(
                 vad = _changed_vad(vad, **vad_changes)
             # 結果に効く設定。ファイルの書き起こしと同じ識別子で、同じ設定の記録を照らす (PR #525 F2)
             settings = _run_settings(args, vad, spec.engine_id)
+            recording_vad = _RecordingVAD(vad)
             padded = np.concatenate([audio, np.zeros(int(TAIL_SILENCE_SEC * rate), dtype=np.float32)])
             source = ClockedFileSource(padded, rate, chunk_ms, clock=clock, sleep=sleep)
             coalescer = _RecordingCoalescer(source.elapsed, lambda: not source.is_active)
-            timed = _TimedEngine(engine, source.elapsed)
+            timed = _TimedEngine(engine, source.elapsed, recording_vad.segment_of)
             # (受け取った時刻, 区間の始め, 区間の終わり, 文, 音声が尽きたあとか)。文はメモリに置くだけで残さない
             received: list[tuple[float, float, float, str, bool]] = []
+            # 途中結果: (受け取った時刻, 区間の始め, 区間の終わり)。文は残さない
+            interims: list[tuple[float, float, float]] = []
             logger.info(
-                "[%d/%d] %s: replaying %.0f s (+%.0f s of silence) in real time",
-                n, len(videos), video.audio_id, len(audio) / rate, TAIL_SILENCE_SEC,
+                "[%d/%d] %s: replaying %.0f s (+%.0f s of silence) in real time%s",
+                n, len(videos), video.audio_id, len(audio) / rate, TAIL_SILENCE_SEC, " with interims" if interim else "",
             )
             with StreamTranscriber(
                 engine=timed,
-                vad_processor=vad,
+                vad_processor=recording_vad,
                 result_coalescer=coalescer,
                 engine_min_rms_dbfs=args.engine_min_rms,
                 engine_energy_metric=args.engine_energy_metric,
                 engine_energy_frame_ms=args.engine_energy_frame_ms,
                 filter_config=cli._create_filter_config(args),
             ) as transcriber:
+                if interim:
+                    # GUI と同じく途中結果を受け取る。途中結果の ASR のすぐあとに同じ thread で呼ばれるので、受け取った
+                    # 時刻を最初に取り、区間はその ASR のものを引く
+                    def on_interim(_result: Any) -> None:
+                        interims.append((source.elapsed(), *timed.last_span))
+
+                    transcriber.set_callbacks(on_interim=on_interim)
                 for result in transcriber.transcribe_sync(source):
                     # 受け取った時刻を最初に取り、ここでは何も処理しない。評価の処理 (正規化と照合) の時間を字幕の
                     # 遅れに足さず、次のチャンクも遅らせない (PR #525 F3)。音声が尽きると source が止まり、そのあとの
@@ -466,6 +540,11 @@ def replay_videos(
                         not source.is_active,
                     ))
             elapsed = source.elapsed()
+            if timed.unmatched:
+                raise RuntimeError(
+                    f"{video.audio_id}: {timed.unmatched} ASR calls got audio that is not a segment the VAD returned,"
+                    " so the final and interim ASR cannot be told apart"
+                )
             captions = [
                 Caption(
                     shown_at, start, end,
@@ -482,6 +561,8 @@ def replay_videos(
                 "duration_sec": round(len(audio) / rate, 3),
                 "tail_silence_sec": TAIL_SILENCE_SEC,
                 "chunk_ms": chunk_ms,
+                # 途中結果を受け取って流したか (GUI の使い方)。有無の違う記録は、まとめて集計しない
+                "interim": interim,
                 "engine_name": engine.get_engine_name(),
                 **settings,
                 "settings_id": _settings_id(settings),
@@ -492,8 +573,18 @@ def replay_videos(
                 # (時刻, 区間の始め, 区間の終わり, 音声が尽きたあとか)。時刻は流し始めてからの秒 (= 音声の上の時刻)
                 "asr_done": [_rounded(row) for row in coalescer.pushed],
                 "shown": [_rounded((c.shown_at, c.start, c.end, c.at_end)) for c in captions],
-                # (始めの時刻, 終わりの時刻, 渡した音声の秒)。確定の区間の ASR だけ (途中結果の ASR は動かない、#360)
+                # (始めの時刻, 終わりの時刻, 渡した音声の秒)。確定の区間の ASR だけ (途中結果なしなら、途中結果の ASR は
+                # 動かない、#360。途中結果ありなら、途中結果の ASR は interim_engine_calls)
                 "engine_calls": [_rounded(row) for row in timed.calls],
+                **(
+                    {
+                        # 途中結果の ASR (engine_calls と同じ形)
+                        "interim_engine_calls": [_rounded(row) for row in timed.interim_calls],
+                        # 受け取った途中結果 (受け取った時刻, 区間の始め, 区間の終わり)。文は残さない
+                        "interims": [_rounded(row) for row in interims],
+                    }
+                    if interim else {}
+                ),
                 # 発話ごとの照合の結果 (文は残さない)。正解に発話ごとの時刻が無いデータでは None
                 "utterances": None if references is None else [
                     dict(zip(row, _rounded(row.values()))) for row in match_utterances(references, captions)
@@ -547,7 +638,73 @@ _ESTIMATE_UNAVAILABLE = {
     "untimed": "区間ごとの処理の時間が無い",
 }
 #: 音声ごとにそろっていなければ全体の値を出さない、測った条件
-_CONDITIONS = ("timing_env", "code", "settings_id")
+_CONDITIONS = ("timing_env", "code", "settings_id", "interim")
+#: 途中結果なしの記録と、確定した区間を照らさない理由 (``finals_check_unavailable``)
+_FINALS_UNAVAILABLE = {
+    "no_record": "途中結果なしで流した記録が無い",
+    "unreadable": "途中結果なしの記録が読めない",
+    "not_without_interim": "途中結果なしの記録ではない",
+    "other_settings": "設定が違う (または設定の記録が無い)",
+    "other_audio": "音声が違う (または音声の記録が無い)",
+    "other_code": "測ったコードが違う (またはコードの記録が無い)",
+    "other_env": "測った環境が違う (または環境の記録が無い)",
+}
+
+
+def _condition(record: dict[str, Any], key: str) -> Any:
+    """測った条件の値。途中結果の有無を残す前の記録は、途中結果なし (#360 から、途中結果を受け取らずに流していた)。"""
+    return bool(record.get("interim", False)) if key == "interim" else record.get(key)
+
+
+def _durations(calls: Sequence[Sequence[float]]) -> list[float]:
+    """ASR の記録 (始めの時刻, 終わりの時刻, 渡した音声の秒) の、1 回ごとの時間。"""
+    return [end - start for start, end, _ in calls]
+
+
+def _asr_load(durations: Sequence[float]) -> dict[str, Any]:
+    """ASR の回数、時間の合計、1 回の時間の P50・P95・最長。"""
+    return {"calls": len(durations), "total_sec": round(sum(durations), 3), "per_call_sec": _end_stats(durations)}
+
+
+def _interim_load(
+    final: Sequence[float], interim: Sequence[float], lags: Sequence[float], received: int
+) -> dict[str, Any]:
+    """途中結果の負荷: 途中結果の ASR、ASR の時間のうち途中結果の割合、受け取った途中結果の数と遅れ。"""
+    total = sum(final) + sum(interim)
+    return {
+        "interim_asr": _asr_load(interim),
+        "interim_asr_share": round(sum(interim) / total, 4) if total else None,
+        "received": received,
+        "lag_sec": _end_stats(lags),
+    }
+
+
+def _final_spans(record: dict[str, Any]) -> tuple[list[list[float]], list[list[float]]]:
+    """確定した区間 (ASR と filter が終わった区間と、受け取った字幕) の (始め, 終わり)。"""
+    return [row[1:3] for row in record["asr_done"]], [row[1:3] for row in record["shown"]]
+
+
+def _finals_check(baseline: Path, record: dict[str, Any]) -> tuple[bool | None, str | None]:
+    """同じ音声を途中結果なしで流した記録 (``replay/<audio_id>.json``) と、確定した区間の時刻が一致するかと、照らさない理由。
+
+    途中結果は確定の区切りに影響しないはず (#528)。受け取った時刻は処理の速さで変わるので照らさない。同じ設定・同じ
+    音声・同じコード・同じ環境の記録とだけ照らす。
+    """
+    if not baseline.exists():
+        return None, "no_record"
+    try:
+        base = json.loads(baseline.read_text(encoding="utf-8"))
+        spans = _final_spans(base)
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        return None, "unreadable"
+    if _condition(base, "interim"):
+        return None, "not_without_interim"
+    for key, reason in (
+        ("settings_id", "other_settings"), ("audio_sha256", "other_audio"), ("code", "other_code"), ("timing_env", "other_env"),
+    ):
+        if base.get(key) is None or base.get(key) != record.get(key):
+            return None, reason
+    return spans == _final_spans(record), None
 
 
 def _file_estimate(file_record: Path, replay_record: dict[str, Any]) -> tuple[list[float] | None, str | None]:
@@ -573,21 +730,26 @@ def _file_estimate(file_record: Path, replay_record: dict[str, Any]) -> tuple[li
     return _asr_waits(base)[1], None
 
 
-def summarize_replay(run_dir: Path, videos: Sequence[LongformRecording]) -> dict[str, Any]:
-    """``<run_dir>/replay/`` の記録を集計し、``summary.json`` / ``summary.md`` を書く。
+def summarize_replay(run_dir: Path, videos: Sequence[LongformRecording], *, interim: bool = False) -> dict[str, Any]:
+    """``<run_dir>/replay/`` (``interim`` なら ``replay-interim/``) の記録を集計し、``summary.json`` / ``summary.md`` を書く。
 
     ``run_dir`` は、同じ設定でファイルで書き起こした結果の出力先 (``<out_dir>/<label>``)。同じ条件のファイルでの記録が
-    あれば、その記録からの推定を並べる (:func:`_file_estimate`)。音声ごとに測った環境・コード・設定のどれかが違えば、
-    ``mixed`` に名前を出し、全体の値は出さない (音声ごとの値だけ。別の条件の値を混ぜて比べない、PR #525 F2)。
+    あれば、その記録からの推定を並べる (:func:`_file_estimate`)。途中結果ありの記録には、途中結果の負荷と、途中結果なしの
+    記録と確定した区間を照らした結果を並べる (:func:`_finals_check`)。音声ごとに測った環境・コード・設定・途中結果の
+    有無のどれかが違えば、``mixed`` に名前を出し、全体の値は出さない (音声ごとの値だけ。別の条件の値を混ぜて比べない、
+    PR #525 F2)。
     """
-    replay_dir = run_dir / "replay"
+    records_dir = replay_dir(run_dir, interim)
     per_video: dict[str, dict[str, Any]] = {}
     rows: list[dict[str, Any]] = []
     totals: dict[str, list[float] | None] = {"asr": [], "shown": [], "estimate": []}
+    loads: dict[str, list[float]] = {"final": [], "interim": [], "lag": []}
+    received = 0
+    finals_same: list[bool | None] = []
     seen: dict[str, set[str]] = {key: set() for key in _CONDITIONS}
     without_times: list[str] = []
     for video in videos:
-        record = json.loads((replay_dir / f"{video.audio_id}.json").read_text(encoding="utf-8"))
+        record = json.loads((records_dir / f"{video.audio_id}.json").read_text(encoding="utf-8"))
         # 音声が尽きたあとに出たものは、ふつうの値に入れない (数だけ出す)
         asr = [t - end for t, _, end, at_end in record["asr_done"] if not at_end]
         shown = [t - end for t, _, end, at_end in record["shown"] if not at_end]
@@ -602,7 +764,23 @@ def summarize_replay(run_dir: Path, videos: Sequence[LongformRecording]) -> dict
         else:
             rows.extend(record["utterances"])
         for key in _CONDITIONS:
-            seen[key].add(json.dumps(record.get(key), sort_keys=True))
+            seen[key].add(json.dumps(_condition(record, key), sort_keys=True))
+        final_durations = _durations(record["engine_calls"])
+        loads["final"].extend(final_durations)
+        interim_row = None
+        if _condition(record, "interim"):
+            interim_durations = _durations(record["interim_engine_calls"])
+            lags = [t - end for t, _, end in record["interims"]]
+            same, finals_unavailable = _finals_check(replay_dir(run_dir) / f"{video.audio_id}.json", record)
+            interim_row = {
+                **_interim_load(final_durations, interim_durations, lags, len(record["interims"])),
+                "finals_same_as_without_interim": same,
+                "finals_check_unavailable": finals_unavailable,
+            }
+            loads["interim"].extend(interim_durations)
+            loads["lag"].extend(lags)
+            received += len(record["interims"])
+            finals_same.append(same)
         per_video[video.audio_id] = {
             "duration_sec": record["duration_sec"],
             "utterances": None if record["utterances"] is None else _utterance_summary(record["utterances"]),
@@ -614,18 +792,31 @@ def summarize_replay(run_dir: Path, videos: Sequence[LongformRecording]) -> dict
             "engine_calls": len(record["engine_calls"]),
             "finals": len(record["asr_done"]),
             "shown_at_end": sum(1 for *_, at_end in record["shown"] if at_end),
+            # 確定の区間の ASR の回数・時間
+            "final_asr": _asr_load(final_durations),
+            # 途中結果の負荷 (途中結果なしの記録では None)
+            "interim": interim_row,
         }
     mixed = [key for key in _CONDITIONS if len(seen[key]) > 1]
     if mixed:
-        total = dict.fromkeys(
-            ("utterances", "asr_since_segment_end_sec", "shown_since_segment_end_sec", "estimate_since_segment_end_sec")
-        )
+        total = dict.fromkeys((
+            "utterances", "asr_since_segment_end_sec", "shown_since_segment_end_sec", "estimate_since_segment_end_sec",
+            "final_asr", "interim",
+        ))
     else:
         total = {
             "utterances": _utterance_summary(rows) if rows else None,
             "asr_since_segment_end_sec": _end_stats(totals["asr"] or []),
             "shown_since_segment_end_sec": _end_stats(totals["shown"] or []),
             "estimate_since_segment_end_sec": None if totals["estimate"] is None else _end_stats(totals["estimate"]),
+            "final_asr": _asr_load(loads["final"]),
+            "interim": None if not finals_same else {
+                **_interim_load(loads["final"], loads["interim"], loads["lag"], received),
+                # 全部の音声で一致すれば真、どれかが違えば偽、照らせない音声があれば None
+                "finals_same_as_without_interim": (
+                    False if False in finals_same else None if None in finals_same else True
+                ),
+            },
         }
     summary = {
         "videos": per_video,
@@ -634,8 +825,8 @@ def summarize_replay(run_dir: Path, videos: Sequence[LongformRecording]) -> dict
         **{key: None if key in mixed else json.loads(next(iter(seen[key]))) for key in _CONDITIONS},
         "mixed": mixed,
     }
-    (replay_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
-    (replay_dir / "summary.md").write_text(_markdown(run_dir.name, summary), encoding="utf-8")
+    (records_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
+    (records_dir / "summary.md").write_text(_markdown(run_dir.name, summary), encoding="utf-8")
     return summary
 
 
@@ -667,14 +858,80 @@ def _utterance_rows(name: str, summary: dict[str, Any] | None) -> list[str]:
     return lines
 
 
+#: 診断の節の、途中結果の有無の説明 (``summary["interim"]``。音声ごとに違えば ``None``)
+_INTERIM_NOTES = {
+    False: "CLI の realtime と同じく途中結果を受け取らないので、途中結果の ASR は動かさない(#360)。ASR を呼んだ回数は"
+    "確定の区間の分だけで、途中結果を出す使い方 (GUI など) の負荷は入らない。",
+    True: "GUI と同じく途中結果を受け取って流した (`on_interim` を登録)。ASR を呼んだ回数は確定の区間の分で、途中結果の"
+    " ASR は「途中結果」の節に分けて出す。",
+    None: "途中結果を受け取ったかどうかが、音声ごとに違う。ASR を呼んだ回数は確定の区間の分。",
+}
+#: 途中結果の節の、音声のあとの列
+_INTERIM_COLUMNS = (
+    "確定の ASR (回)", "確定の ASR (合計秒)", "確定の ASR 1 回 (秒)", "途中結果の ASR (回)", "途中結果の ASR (合計秒)",
+    "途中結果の ASR 1 回 (秒)", "途中結果の割合", "受け取った途中結果", "途中結果の遅れ (秒)", "確定の区間 (途中結果なしと)",
+)
+
+
+def _finals_cell(same: bool | None, unavailable: str | None) -> str:
+    if same is None:
+        return _FINALS_UNAVAILABLE[unavailable] if unavailable else "—"
+    return "一致" if same else "**違う**"
+
+
+def _interim_row(name: str, final: dict[str, Any], interim: dict[str, Any], finals: str) -> str:
+    cells = [
+        str(final["calls"]), f"{final['total_sec']:.1f}", _cell(final["per_call_sec"]),
+        str(interim["interim_asr"]["calls"]), f"{interim['interim_asr']['total_sec']:.1f}",
+        _cell(interim["interim_asr"]["per_call_sec"]), _share(interim["interim_asr_share"]), str(interim["received"]),
+        _cell(interim["lag_sec"]), finals,
+    ]
+    return f"| {name} | " + " | ".join(cells) + " |"
+
+
+def _interim_section(summary: dict[str, Any]) -> list[str]:
+    """途中結果ありの記録の、途中結果の負荷の節 (途中結果ありの記録が無ければ出さない)。"""
+    videos = {audio_id: row for audio_id, row in summary["videos"].items() if row["interim"] is not None}
+    if not videos:
+        return []
+    lines = [
+        "## 途中結果 (GUI など `on_interim` を登録する使い方)",
+        "",
+        "| 音声 | " + " | ".join(_INTERIM_COLUMNS) + " |",
+        "|---|" + "---:|" * len(_INTERIM_COLUMNS),
+    ]
+    for audio_id, row in videos.items():
+        interim = row["interim"]
+        lines.append(_interim_row(
+            audio_id, row["final_asr"], interim,
+            _finals_cell(interim["finals_same_as_without_interim"], interim["finals_check_unavailable"]),
+        ))
+    total = summary["total"]
+    if not summary["mixed"] and total["interim"] is not None:
+        lines.append(_interim_row(
+            "**全体**", total["final_asr"], total["interim"], _finals_cell(total["interim"]["finals_same_as_without_interim"], None),
+        ))
+    lines += [
+        "",
+        "1 回の時間と遅れは P50 / P95 / 最長。途中結果の割合は、ASR の時間 (確定と途中結果の合計) のうち途中結果の分。"
+        "受け取った途中結果は、ASR の文が空のもの・filter で落としたもの・EnergyGate で ASR を飛ばしたものを含まない。"
+        "途中結果の遅れは、途中結果の区間の終わり (VAD が途中結果の区間を渡した時刻) から受け取るまでで、前の処理を待つ"
+        "時間と ASR の時間が入る。確定の区間は、同じ設定・同じ音声・同じコード・同じ環境で途中結果なしで流した記録"
+        " (`replay/`) と、ASR と filter が終わった区間・受け取った字幕の区間の時刻を照らした結果 (途中結果は確定の区切りに"
+        "影響しないはず。受け取った時刻は処理の速さで変わるので照らさない)。",
+        "",
+    ]
+    return lines
+
+
 def _markdown(label: str, summary: dict[str, Any]) -> str:
     total = summary["total"]
     mixed = summary["mixed"]
-    lines = [f"# 実時間で流した結果: `{label}`", ""]
+    lines = [f"# 実時間で流した結果: `{label}`{' (途中結果あり)' if summary['interim'] else ''}", ""]
     if mixed:
         lines += [
-            f"**音声ごとに測った条件が違う ({', '.join(mixed)})。全体の値は出さない。同じ環境・同じコード・同じ設定で"
-            "測り直して比べる。**",
+            f"**音声ごとに測った条件が違う ({', '.join(mixed)})。全体の値は出さない。同じ環境・同じコード・同じ設定・"
+            "同じ途中結果の有無で測り直して比べる。**",
             "",
         ]
     lines += [
@@ -740,10 +997,10 @@ def _markdown(label: str, summary: dict[str, Any]) -> str:
         "区間ごとの処理の時間から出した値。発話の終わりから VAD が区間を閉じるまでの無音の待ち (`min_silence_ms`) は、"
         "起点より前なので実時間の値にも推定にも入らない (参照発話区間の終わりから測る上の値には入る)。無音の待ちを"
         "変える設定は、この節ではなく上の値で比べる。最大の遅れは、処理が音声に追いつかず、録り終えた"
-        "音声を渡すのが遅れた最大の秒数。CLI の realtime と同じく途中結果を受け取らないので、途中結果の ASR は動かさない"
-        "(#360)。ASR を呼んだ回数は確定の区間の分だけで、途中結果を出す使い方 (GUI など) の負荷は入らない。",
+        "音声を渡すのが遅れた最大の秒数。" + _INTERIM_NOTES[summary["interim"]],
         "",
     ]
+    lines += _interim_section(summary)
     env, code = summary["timing_env"], summary["code"]
     if env is not None and code is not None and summary["settings_id"] is not None:
         device = env.get("device", "unknown")
