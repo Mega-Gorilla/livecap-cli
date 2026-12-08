@@ -49,6 +49,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 | 開発: Claude Code のセッションを git worktree で並べて動かす手順を `CLAUDE.md` に書き、`.worktreeinclude` と `.gitignore` を整えた | Documentation | — |
 | 開発: Linux の GPU runner (Ubuntu-Desktop) の手引きを、linger を有効にした運用 (電源投入時に runner と Desktop Commander が起動する) に合わせた | Documentation | — |
 | YODAS2 から作る長尺の評価データについて、元のデータの問題点と、手を加えた内容・残る限界を説明する文書を追加 | Documentation | [#488] |
+| 較正の script の `--help` が落ちる問題を修正 — `sweep` は常に落ち、`gen_mixed_noisy_speech` は日本語 Windows で出力をリダイレクトすると落ちていた | Fixed | [#338] |
+| ReazonSpeech の confidence filter の説明にあった数字を訂正 — 既定 `-0.40` で話し声を誤って捨てる率は 3.86% (「5.4%」と書いていた。5.4% は採用しなかった `-0.37` の値)。以前の既定 `-0.20` の 42.5% は同じ corpus の値で、その根拠を Phase 2 report に載せた | Documentation | [#334] |
 
 ### Added
 
@@ -263,6 +265,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+#### 較正の script の `--help` が落ちる問題を修正 ([#338])
+
+- **Before**: `python -m benchmarks.confidence_calibration.sweep --help` が `ValueError: unsupported format character` で落ちた (help の `%LOCALAPPDATA%` を、argparse が `%` 書式として展開する)。`gen_mixed_noisy_speech --help` は、日本語 Windows で出力をリダイレクトすると `UnicodeEncodeError` で落ちた (説明文に cp932 に無い `≤` があった)
+- **After**: どちらも表示できる。`sweep` の `--engine` の説明に `qwen3asr_large` を足した
+- **追加**: 較正の script 9 本すべてについて、`--help` が終了コード 0 で出て、cp932 で表せることを確かめるテスト (`tests/benchmark_tests/confidence_calibration/test_cli_help.py`)
+- **Migration**: なし。書き起こしと filter の動作は変わらない
+
 #### WhisperS2T で、長い区間の書き起こしの後ろが黙って消えていた問題を修正し、WhisperS2T の VAD を使わないようにした ([#518])
 
 - **Before**: WhisperS2T は、渡された音声を最長 29 秒ずつの部分に分けて書き起こし、部分を全部リストで返す。`whispers2t` engine は、その最初の部分 (`outputs[0][0]`) しか使っていなかったので、29 秒を超える区間などで **2 つ目以降の部分の文が黙って消えた**。confidence (filter が見る `no_speech_prob` など) も、最初の部分からだけ取っていた。また既定 (`use_vad=True`) では `transcribe_with_vad` を呼び、WhisperS2T 同梱の VAD (NVIDIA NeMo の Frame MarbleNet) が、LiveCap の VAD が切った区間をもう一度切っていた (ベンチマークの短い文は `use_vad=False` で測っていたので、製品と測ったものが違った)。[#488] の英語の長尺の評価で見つかった。英語の preset には区間の長さの上限が無く、決算説明会の 66 分の音声では、500 区間のうち 25 区間 (30 秒以上の 22 区間はすべて) が部分に分かれ、1,515 語が消えていた。`--vad off` (区間を切らずにファイル全体を渡す) では、最初の 29 秒ほどしか書き起こさなかった
@@ -376,6 +385,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Details**: [#470]
 
 ### Documentation
+
+#### ReazonSpeech の閾値の説明にあった「FRR 42.5% → 5.4%」の 5.4% を訂正 ([#334])
+
+- **訂正**: 既定の `-0.40` で話し声を誤って捨てる率 (FRR) は、Phase 2 の話し声 699 件で 3.86% (きれいな音声 449 件では 2.90%)。5.4% は、F1 が最大になるが採用しなかった `-0.37` の値だった ([Phase 2 report](docs/research/calibration-japan-engines-phase2-2026-07.md) §2.1.1)
+- **追加**: 以前の既定 `-0.20` の値を Phase 2 report §2.1.5 に載せた。同じ corpus で 42.49% (きれいな音声では 43.65%)。これまで report の表には無く、当時の sweep の生の JSON にだけあった (出典の file と SHA-256 を §2.1.5 に書いた)。したがって比較は「Phase 2 の同じ corpus で 42.49% → 3.86%」になる
+- **訂正 (0.1.0 の節の記述)**: 0.1.0 の「Confidence filter 既定閾値を Phase 2 report 反映で更新」は、ReazonSpeech を「42.5% を 5.4% に改善」と書いているが、正しくは上のとおり 42.49% → 3.86%。また「全 engine で Pareto gate を実測 evidence に基づき採用」は、全 engine が同じ gate を満たしたように読めるが、gate は engine ごとに満たせる段階で選んだ (ReazonSpeech と WhisperS2T は relaxed_B、Parakeet_ja は strict、Qwen3-ASR は SNR 10 dB で 6% のため relaxed_C)。リリース済みの節は書き換えない決まり (`AGENTS.md`) なので、訂正はここに書く
+- **対象**: `FilterConfig` の docstring とコメント (`livecap_cli/transcription/confidence_filter.py`)、[`docs/reference/api.md`](docs/reference/api.md)、[`docs/audio-filter-reference.md`](docs/audio-filter-reference.md)、[Phase 2 report](docs/research/calibration-japan-engines-phase2-2026-07.md) §2.1.5
+- 実行時の動作は変わらない (既定の閾値は `-0.40` のまま)
 
 #### 開発: Claude Code のセッションを git worktree で並べて動かす手順を追加
 

@@ -474,7 +474,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         prog="benchmarks.confidence_calibration.gen_mixed_noisy_speech",
         description=(
             "Generate Layer 3 SNR-mixed noisy_speech corpus for Issue #334 PR-4 "
-            "Pareto gate `noisy_speech_frr by SNR ≤ 5%`."
+            # help は cp932 の端末やリダイレクト先へも出るので、cp932 に無い文字 (U+2264) は使わない
+            "Pareto gate `noisy_speech_frr by SNR <= 5%`."
         ),
     )
     parser.add_argument(

@@ -25,6 +25,21 @@ from benchmarks.confidence_calibration.sweep import (
 )
 
 
+# ----------------- --help ------------------------------------------------
+
+
+def test_help_renders(capsys):
+    """argparse は help を ``%`` 書式で展開する。``%LOCALAPPDATA%`` をそのまま書くと
+    ``--help`` が ``ValueError`` で落ちていた。"""
+    with pytest.raises(SystemExit) as exc:
+        main(["--help"])
+
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    assert "%LOCALAPPDATA%" in out
+    assert "qwen3asr_large" in out
+
+
 # ----------------- _parse_engine_kwargs ---------------------------------
 
 
