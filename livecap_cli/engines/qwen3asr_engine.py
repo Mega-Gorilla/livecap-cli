@@ -27,7 +27,13 @@ import numpy as np
 from .base_engine import BaseEngine, EngineConfidence, TranscriptionResult
 from .generation_limit import ChosenTokenLogprobs, max_new_tokens_for, stop_token_ids, stopped_at_token_limit
 from .model_memory_cache import ModelMemoryCache
-from .qwen3asr_checkpoint import CONFIG_FILES, convert_checkpoint, is_non_hf_checkpoint, non_hf_repo_id
+from .qwen3asr_checkpoint import (
+    CONFIG_FILES,
+    convert_checkpoint,
+    is_non_hf_checkpoint,
+    non_hf_repo_id,
+    verify_hf_weights,
+)
 from .repo_dir_engine import RepoDirModelMixin, RepoDirSpec
 from .qwen3asr_languages import QWEN_ASR_LANGUAGE_NAMES as _QWEN_ASR_LANGUAGE_NAMES
 
@@ -418,6 +424,10 @@ class Qwen3ASREngine(RepoDirModelMixin, BaseEngine):
         ``<cache_root>/huggingface/hub`` の snapshot、0.3.0 の正本 ``<models_root>/Qwen--Qwen3-ASR-*/``、
         engine subdir ``<models_root>/qwen3asr/``、0.1.0 の既定 HF cache (root の外。消さない)。
         変換できたら root の中の元を全部消す。``-hf`` の正本が既にあれば、元を消すだけ。
+
+        元を消すのは、``-hf`` の重みの一覧が既知の一覧と一致する
+        (:func:`~livecap_cli.engines.qwen3asr_checkpoint.verify_hf_weights`) ときだけ。必要な tensor が
+        欠けた重みや別の大きさのモデルの重みは正本にせず、元も消さない (``-hf`` を download する)。
         """
         super()._reconcile_legacy_layouts(model_path)
         source_repo = non_hf_repo_id(self.model_name)
@@ -437,43 +447,46 @@ class Qwen3ASREngine(RepoDirModelMixin, BaseEngine):
         fetch_error: list[BaseException] = []
 
         def convert(source: Path, payload: Path) -> None:
+            # convert_legacy_dir が正本の lock の中で呼ぶ。config の置き場は**この中で**作って、写して、
+            # 消す — 置き場は正本ごとに 1 つなので、lock を放した後に消すと、同じモデルを同時にロードする
+            # 別の呼び出しが写している最中に消える (PR #527 レビュー)
             if fetch_error:
                 raise fetch_error[0]  # 取れなかったら、次の候補で取り直さない
             try:
-                fetch_repo_dir(
-                    self.model_name,
-                    hub_root=manager.get_huggingface_cache_dir(),
-                    staging_root=staging_root,
-                    destination=config_dir,
-                    allow_patterns=CONFIG_FILES,
-                    required=CONFIG_FILES,
-                )
-            except Exception as exc:  # noqa: BLE001 - convert_legacy_dir が warning にして download へ進む
-                fetch_error.append(exc)
-                raise
-            convert_checkpoint(source, payload, config_dir=config_dir)
+                try:
+                    fetch_repo_dir(
+                        self.model_name,
+                        hub_root=manager.get_huggingface_cache_dir(),
+                        staging_root=staging_root,
+                        destination=config_dir,
+                        allow_patterns=CONFIG_FILES,
+                        required=CONFIG_FILES,
+                    )
+                except Exception as exc:  # noqa: BLE001 - convert_legacy_dir が warning にして download へ進む
+                    fetch_error.append(exc)
+                    raise
+                convert_checkpoint(source, payload, config_dir=config_dir)
+            finally:
+                shutil.rmtree(config_dir, ignore_errors=True)
+                try:
+                    config_dir.parent.rmdir()
+                except OSError:
+                    pass  # 無い、または別のモデル (0.6B / 1.7B) のロードが使っている
 
-        try:
-            convert_legacy_dir(
-                model_path,
-                repo_id=self.model_name,
-                source_repo_id=source_repo,
-                models_root=manager.models_root,
-                cache_root=manager.cache_root,
-                staging_root=staging_root,
-                required=self.REQUIRED_FILES,
-                accepts=is_non_hf_checkpoint,
-                convert=convert,
-                engine_subdirs=("qwen3asr",),
-                legacy_names=(source_repo.replace("/", "--"),),
-            )
-        finally:
-            # 自分の分だけ消す (0.6B と 1.7B を同時にロードしても互いの置き場を消さない)
-            shutil.rmtree(config_dir, ignore_errors=True)
-            try:
-                config_dir.parent.rmdir()
-            except OSError:
-                pass  # 無い、または別のロードが使っている
+        convert_legacy_dir(
+            model_path,
+            repo_id=self.model_name,
+            source_repo_id=source_repo,
+            models_root=manager.models_root,
+            cache_root=manager.cache_root,
+            staging_root=staging_root,
+            required=self.REQUIRED_FILES,
+            accepts=is_non_hf_checkpoint,
+            convert=convert,
+            verify=lambda directory: verify_hf_weights(directory, self.model_name),
+            engine_subdirs=("qwen3asr",),
+            legacy_names=(source_repo.replace("/", "--"),),
+        )
 
     def _load_model_from_path(self, model_path: Path) -> Qwen3ASRBundle:
         """Step 4: モデルファイルからロード（70-90%）"""

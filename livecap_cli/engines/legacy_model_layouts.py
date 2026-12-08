@@ -499,6 +499,7 @@ def convert_legacy_dir(
     required: Sequence[str],
     accepts: Callable[[Path], bool],
     convert: Callable[[Path, Path], None],
+    verify: Callable[[Path], None],
     engine_subdirs: Sequence[str] = (),
     legacy_names: Sequence[str] = (),
 ) -> Optional[Manifest]:
@@ -512,9 +513,17 @@ def convert_legacy_dir(
       flattened dir → engine subdir → root の外の hub snapshot)。``accepts(dir)`` を通るものだけ使う
     * ``convert(source dir, payload dir)`` が payload に正本の中身を全部作る。manifest
       (``source="converted"``) → ``publish_dir`` (validate 込み) の**後にだけ**旧側を消す
-    * 正本が既にあれば、旧版の配置 (二重保持) を消すだけで変換しない
+    * **旧側を消してよいのは、正本が model として使えると確かめた後だけ。** ``verify(dir)`` は dir が
+      ``repo_id`` の使える正本でなければ例外を出す (重みの過不足など)。manifest と ``required`` が見るのは
+      「ファイルが揃っているか」までで、欠けた重みは実ロードまで分からない — そのとき旧側が消えていると
+      戻せない (PR #527 レビュー)。変換した payload は publish の**前**に、既にある正本は旧側を消す**前**に
+      ``verify`` を通す
+    * 正本が既にあれば変換しない。``verify`` を通れば旧版の配置 (二重保持) を消し、通らなければ残す
+      (正本がロードに失敗して無効化されたら、次のロードで旧版から変換し直せる)
     * どの候補からも作れなければ何も消さない。root の外の候補は消さない (``cleanup`` が空)
-    * download / :func:`migrate_dir` と同じ destination 単位の lock を取る
+    * download / :func:`migrate_dir` と同じ destination 単位の lock を取る。``convert`` / ``verify`` は
+      lock の中で呼ぶので、``convert`` が使う一時的な置き場も ``convert`` の中で片付けること
+      (lock を放した後に消すと、同じ destination の次の呼び出しが使っている最中に消える)
     """
     destination = Path(destination)
     required = tuple(required)
@@ -534,7 +543,13 @@ def convert_legacy_dir(
 
         manifest = validate_repo_dir(destination, repo_id=repo_id, required=required)
         if manifest is not None:
-            _remove_legacy(all_cleanup, roots=(models_root, cache_root))
+            if all_cleanup:
+                try:
+                    verify(destination)
+                except Exception as exc:  # noqa: BLE001 - 確かめられない正本を根拠に旧側を消さない
+                    logger.warning(f"正本を確かめられないので、旧版 ({source_repo_id}) の配置を残す: {destination} ({exc})")
+                else:
+                    _remove_legacy(all_cleanup, roots=(models_root, cache_root))
             return manifest
 
         for candidate in candidates:
@@ -544,6 +559,7 @@ def convert_legacy_dir(
             payload = staging_root / f"{destination.name}.convert-{uuid.uuid4().hex[:8]}"
             try:
                 convert(candidate.source, payload)
+                verify(payload)
                 manifest = build_manifest_from_dir(payload, repo_id=repo_id, source="converted")
                 (payload / MANIFEST_NAME).write_text(manifest.to_json(), encoding="utf-8")
                 publish_dir(

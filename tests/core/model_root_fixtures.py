@@ -127,13 +127,10 @@ def safetensors_bytes(tensors: dict) -> bytes:
 NON_HF_QWEN3ASR_CONFIG = b'{"model_type": "qwen3_asr", "thinker_config": {"text_config": {"tie_word_embeddings": true}}}'
 
 
-def non_hf_qwen3asr_files(*, lm_head: bytes | None = None) -> dict:
-    """非 ``-hf`` の Qwen3-ASR の正本 (0.3.0) の最小の形。重みは F32 の小さな tensor。
-
-    ``lm_head`` を渡すと出力層をその byte 列にする (既定は埋め込みと同じ = 共有)。
-    """
+def non_hf_qwen3asr_weights(*, lm_head: bytes | None = None) -> dict:
+    """非 ``-hf`` の Qwen3-ASR の重みの最小の形 (:func:`safetensors_bytes` に渡す ``{name: (dtype, shape, data)}``)。"""
     embed = struct_floats(1.0, 2.0, 3.0, 4.0)
-    weights = {
+    return {
         "thinker.audio_tower.conv2d1.weight": ("F32", (2,), struct_floats(0.5, -0.5)),
         "thinker.audio_tower.layers.0.fc1.bias": ("F32", (1,), struct_floats(0.25)),
         "thinker.audio_tower.proj1.weight": ("F32", (2,), struct_floats(1.5, 2.5)),
@@ -143,12 +140,46 @@ def non_hf_qwen3asr_files(*, lm_head: bytes | None = None) -> dict:
         "thinker.model.layers.0.self_attn.q_proj.weight": ("F32", (1,), struct_floats(7.0)),
         "thinker.model.norm.weight": ("F32", (1,), struct_floats(9.0)),
     }
+
+
+def non_hf_qwen3asr_files(*, lm_head: bytes | None = None, weights: dict | None = None) -> dict:
+    """非 ``-hf`` の Qwen3-ASR の正本 (0.3.0) の最小の形。重みは F32 の小さな tensor。
+
+    ``lm_head`` を渡すと出力層をその byte 列にする (既定は埋め込みと同じ = 共有)。``weights`` を渡すと
+    重みをそれにする (tensor を欠かす、shape を変える、など)。
+    """
     return {
         "config.json": NON_HF_QWEN3ASR_CONFIG,
-        "model.safetensors": safetensors_bytes(weights),
+        "model.safetensors": safetensors_bytes(non_hf_qwen3asr_weights(lm_head=lm_head) if weights is None else weights),
         "tokenizer_config.json": b"{}",
         "preprocessor_config.json": b"{}",
     }
+
+
+def hf_qwen3asr_weights() -> bytes:
+    """:func:`non_hf_qwen3asr_files` の重みを ``-hf`` の形式へ変換したもの (``model.safetensors`` の byte 列)。
+
+    ``-hf`` の正本を「重みが model として使える」形で置くテスト用。名前の付け替えは本体の
+    :func:`qwen3asr_checkpoint.hf_weight_name` と同じ表で行う (出力層は ``-hf`` では持たない)。
+    """
+    from livecap_cli.engines.qwen3asr_checkpoint import hf_weight_name
+
+    return safetensors_bytes(
+        {hf_weight_name(name): spec for name, spec in non_hf_qwen3asr_weights().items() if name != "thinker.lm_head.weight"}
+    )
+
+
+def use_fixture_qwen3asr_weights(monkeypatch, tmp_path: Path, *repo_ids: str) -> None:
+    """``repo_ids`` の既知の重みの一覧 (``qwen3asr_checkpoint.KNOWN_WEIGHTS``) を、:func:`hf_qwen3asr_weights`
+    の一覧に差し替える。本物の一覧 (0.6B は 611 tensor) の重みはテストで作れないため。"""
+    from livecap_cli.engines import qwen3asr_checkpoint as ck
+
+    directory = tmp_path / "fixture-qwen3asr-weights"
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "model.safetensors").write_bytes(hf_qwen3asr_weights())
+    inventory = ck.weight_inventory(directory)
+    for repo_id in repo_ids:
+        monkeypatch.setitem(ck.KNOWN_WEIGHTS, repo_id, inventory)
 
 
 def struct_floats(*values: float) -> bytes:

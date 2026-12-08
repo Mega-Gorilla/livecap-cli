@@ -12,30 +12,50 @@
   ファイル (:data:`CONFIG_FILES`、十数 MB) だけを取る (呼び出し側、:func:`convert_checkpoint` の
   ``config_dir``)
 
+**読む前に確かめること** (PR #527 レビュー):
+
+* 元の重みの場所: index (``model.safetensors.index.json``) の shard 名は通常の取得経路と同じ規則
+  (:func:`model_store.shards_of_index`) で読み、実体は dir の中か、hub の snapshot なら同じ repo の
+  ``blobs/`` (symlink の先) にあるものだけを使う
+* safetensors の header: header 長・offset・dtype × shape をファイルの大きさと突き合わせてから data を
+  読む (safetensors の実装と同じ規則)。index の ``weight_map`` と shard の中身が合わなければ変換しない
+* 変換した重みの一覧: tensor の (名前, dtype, shape) の一覧が、対応する ``-hf`` の repo の既知の一覧
+  (:data:`KNOWN_WEIGHTS`) と一致することを :func:`verify_hf_weights` で確かめる。必要な tensor が欠けた
+  重みや、別の大きさのモデルの重みを ``-hf`` の正本にしない
+
 候補の探索・lock・manifest・publish・旧側の削除は :func:`legacy_model_layouts.convert_legacy_dir`
 (旧配置の取り込みと同じ枠組み)。
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import math
+import os
 import shutil
 import struct
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Dict, List, Optional, Tuple
+from typing import Any, BinaryIO, Dict, Iterable, List, Optional, Tuple
+
+from .model_store import shards_of_index
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
     "CONFIG_FILES",
+    "KNOWN_WEIGHTS",
     "CheckpointConversionError",
+    "WeightInventory",
     "convert_checkpoint",
     "convert_weights",
     "hf_weight_name",
     "is_non_hf_checkpoint",
     "non_hf_repo_id",
+    "verify_hf_weights",
+    "weight_inventory",
 ]
 
 #: ``-hf`` の repo から取る、重み以外のファイル。engine の ``Qwen3ASREngine.REQUIRED_FILES`` から
@@ -64,6 +84,54 @@ _EMBED_TOKENS = "thinker.model.embed_tokens.weight"
 _INDEX_NAME = "model.safetensors.index.json"
 _SINGLE_NAME = "model.safetensors"
 _COPY_CHUNK = 16 * 1024 * 1024
+
+#: safetensors の dtype → 1 要素の byte 数 (safetensors の仕様)。ここに無い dtype の重みは変換しない
+_DTYPE_BYTES = {
+    "BOOL": 1,
+    "U8": 1,
+    "I8": 1,
+    "I16": 2,
+    "U16": 2,
+    "F16": 2,
+    "BF16": 2,
+    "I32": 4,
+    "U32": 4,
+    "F32": 4,
+    "I64": 8,
+    "U64": 8,
+    "F64": 8,
+}
+#: safetensors の実装が受け付ける header の上限 (100 MB)
+_MAX_HEADER_BYTES = 100_000_000
+
+
+@dataclass(frozen=True)
+class WeightInventory:
+    """重みの一覧の指紋: tensor の数と、(名前, dtype, shape) の一覧の SHA-256。
+
+    重みの中身 (byte 列) は含まない。「model が要る tensor が、要る形で全部あり、余計なものが無い」ことを
+    header だけで確かめるためのもの。
+    """
+
+    tensors: int
+    digest: str
+
+
+#: ``-hf`` の repo の重みの一覧。変換した重みと、旧側を消す根拠にする ``-hf`` の正本は、これと一致する
+#: ものだけを「使える」とみなす (:func:`verify_hf_weights`)。
+#:
+#: 公式の ``-hf`` repo の safetensors の header から取った (0.6B: commit ``7f1569a``、1.7B: commit
+#: ``bcd2b5b``)。指紋はファイルの分け方に依らないので、公式が 1 ファイルで配る 1.7B と、非 ``-hf`` の
+#: 2 分割を変換した 1.7B は同じ値になる (実モデルで確かめた、PR #527)。``-hf`` の repo の重みの構成が
+#: 変わったら、ここに足すまでは変換せずに download し、旧側も消さない
+KNOWN_WEIGHTS: Dict[str, WeightInventory] = {
+    "Qwen/Qwen3-ASR-0.6B-hf": WeightInventory(
+        611, "b39ae78a1305c3a07ccdaec886ac85adf3f59e7642f93c87f89aa615ee9dab63"
+    ),
+    "Qwen/Qwen3-ASR-1.7B-hf": WeightInventory(
+        707, "6cf010d0aa3a50393fbedd77dab6bef0dfd8ed8994a4a27bd1d8d445f7781659"
+    ),
+}
 
 
 class CheckpointConversionError(RuntimeError):
@@ -112,42 +180,163 @@ class _Tensor:
 
 @dataclass(frozen=True)
 class _Shard:
-    path: Path
+    name: str  # dir からの相対名 (書き出すときの名前)
+    path: Path  # 実体 (symlink を解決済み)
     data_offset: int  # ファイルの先頭から data 領域まで (8 + header 長)
     tensors: Tuple[_Tensor, ...]
 
 
-def _read_shard(path: Path) -> _Shard:
-    with path.open("rb") as f:
-        raw = f.read(8)
-        if len(raw) != 8:
-            raise CheckpointConversionError(f"safetensors の header が読めない: {path}")
-        (length,) = struct.unpack("<Q", raw)
-        try:
-            header = json.loads(f.read(length))
-        except ValueError as exc:
-            raise CheckpointConversionError(f"safetensors の header が壊れている: {path}") from exc
-    tensors = []
-    for name, info in header.items():
-        if name == "__metadata__":
-            continue
-        start, end = info["data_offsets"]
-        tensors.append(_Tensor(name, info["dtype"], tuple(info["shape"]), int(start), int(end)))
-    tensors.sort(key=lambda t: t.start)
-    return _Shard(path, 8 + length, tuple(tensors))
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _source_shards(directory: Path) -> List[Path]:
+def _unique_object(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    """JSON の object を dict にする。同じ key が 2 度あれば ``ValueError`` (``json`` は黙って後を採る)。"""
+    out: Dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"同じ key が 2 つある: {key}")
+        out[key] = value
+    return out
+
+
+def _tensor_of(name: str, info: Any, path: Path) -> _Tensor:
+    if not isinstance(info, dict):
+        raise CheckpointConversionError(f"safetensors の header が壊れている ({name}): {path}")
+    dtype, shape, offsets = info.get("dtype"), info.get("shape"), info.get("data_offsets")
+    if (
+        dtype not in _DTYPE_BYTES
+        or not isinstance(shape, list)
+        or not all(_is_int(d) and d >= 0 for d in shape)
+        or not isinstance(offsets, list)
+        or len(offsets) != 2
+        or not all(_is_int(o) for o in offsets)
+        or not 0 <= offsets[0] <= offsets[1]
+    ):
+        raise CheckpointConversionError(f"safetensors の header が壊れている ({name}): {path}")
+    if offsets[1] - offsets[0] != math.prod(shape) * _DTYPE_BYTES[dtype]:
+        raise CheckpointConversionError(f"tensor の大きさが dtype × shape と合わない ({name}): {path}")
+    return _Tensor(name, dtype, tuple(shape), offsets[0], offsets[1])
+
+
+def _read_shard(name: str, path: Path) -> _Shard:
+    """safetensors の header を読み、**data を読む前に**ファイルの大きさと突き合わせる。
+
+    safetensors の実装と同じ規則で確かめる: header 長がファイルに収まる、tensor が data 領域を先頭から
+    隙間も重なりもなく埋める、最後の tensor の終わりがファイルの終わりに一致する、各 tensor の byte 数が
+    dtype × shape に一致する。合わなければ :class:`CheckpointConversionError` (壊れた cache を変換しない)。
+    """
+    try:
+        with path.open("rb") as f:
+            file_size = os.fstat(f.fileno()).st_size
+            raw = f.read(8)
+            if len(raw) != 8:
+                raise CheckpointConversionError(f"safetensors の header が読めない: {path}")
+            (length,) = struct.unpack("<Q", raw)
+            if not 0 < length <= min(file_size - 8, _MAX_HEADER_BYTES):
+                raise CheckpointConversionError(f"safetensors の header 長がファイルの大きさと合わない: {path}")
+            encoded = f.read(length)
+    except OSError as exc:
+        raise CheckpointConversionError(f"safetensors が読めない: {path} ({exc})") from exc
+    try:
+        if len(encoded) != length:
+            raise ValueError("header が途中で切れている")
+        header = json.loads(encoded.decode("utf-8"), object_pairs_hook=_unique_object)
+    except ValueError as exc:
+        raise CheckpointConversionError(f"safetensors の header が壊れている: {path} ({exc})") from exc
+    if not isinstance(header, dict):
+        raise CheckpointConversionError(f"safetensors の header が壊れている: {path}")
+    tensors = [_tensor_of(key, info, path) for key, info in header.items() if key != "__metadata__"]
+    tensors.sort(key=lambda t: (t.start, t.end))
+    expected = 0
+    for t in tensors:
+        if t.start != expected:
+            raise CheckpointConversionError(f"tensor の offset に隙間か重なりがある ({t.name}): {path}")
+        expected = t.end
+    if expected != file_size - 8 - length:
+        raise CheckpointConversionError(f"data 領域がファイルの大きさと合わない: {path}")
+    return _Shard(name, path, 8 + length, tuple(tensors))
+
+
+def _weight_path(directory: Path, name: str, roots: Tuple[Path, ...]) -> Path:
+    """``directory / name`` の実体。通常ファイルで、``roots`` のどれかの中にあるものだけ。"""
+    path = directory / name
+    try:
+        real = path.resolve()
+        inside = real.is_file() and any(real.is_relative_to(root) for root in roots)
+    except OSError as exc:
+        raise CheckpointConversionError(f"重みが読めない: {path} ({exc})") from exc
+    if not inside:
+        raise CheckpointConversionError(f"重みが無いか、dir の外を指している: {path}")
+    return real
+
+
+def _read_weights(directory: Path) -> Tuple[List[_Shard], Dict[str, Tuple[_Shard, _Tensor]], bool]:
+    """``directory`` の重み (1 ファイル、または index + shard) の header を全部読んで確かめる。
+
+    返すのは (shard の一覧、tensor 名 → (shard, tensor)、分割形式か)。確かめること:
+
+    * shard 名は :func:`model_store.shards_of_index` の規則 (絶対 path・``..``・dir の外は不可)
+    * 実体は ``directory`` の中か、hub の snapshot (``snapshots/<sha>/``) なら同じ repo の ``blobs/`` の中
+      (hub は snapshot から ``../../blobs/<hash>`` への symlink を張る)
+    * 各 shard の header (:func:`_read_shard`)、同じ名前の tensor が 2 つ無いこと
+    * 分割形式では、index の ``weight_map`` が shard の中身と一致すること
+    """
+    roots = [directory.resolve()]
+    if directory.parent.name == "snapshots":
+        roots.append((directory.parent.parent / "blobs").resolve())
     index = directory / _INDEX_NAME
+    weight_map: Optional[Dict[str, str]] = None
     if index.is_file():
-        weight_map = json.loads(index.read_text(encoding="utf-8")).get("weight_map")
-        if not isinstance(weight_map, dict) or not weight_map:
-            raise CheckpointConversionError(f"index に weight_map が無い: {index}")
-        return [directory / name for name in sorted(set(weight_map.values()))]
-    single = directory / _SINGLE_NAME
-    if single.is_file():
-        return [single]
-    raise CheckpointConversionError(f"重みが無い: {directory}")
+        names = shards_of_index(index)
+        if names is None:
+            raise CheckpointConversionError(f"index が読めないか、dir の外を指している: {index}")
+        weight_map = json.loads(index.read_text(encoding="utf-8"))["weight_map"]
+    elif (directory / _SINGLE_NAME).is_file():
+        names = (_SINGLE_NAME,)
+    else:
+        raise CheckpointConversionError(f"重みが無い: {directory}")
+
+    shards = [_read_shard(name, _weight_path(directory, name, tuple(roots))) for name in sorted(names)]
+    located: Dict[str, Tuple[_Shard, _Tensor]] = {}
+    for shard in shards:
+        for t in shard.tensors:
+            if t.name in located:
+                raise CheckpointConversionError(f"同じ名前の重みが 2 つある: {t.name}")
+            located[t.name] = (shard, t)
+    if weight_map is not None and weight_map != {name: shard.name for name, (shard, _) in located.items()}:
+        raise CheckpointConversionError(f"index の weight_map が shard の中身と合わない: {index}")
+    return shards, located, weight_map is not None
+
+
+def _inventory_of(tensors: Iterable[_Tensor]) -> WeightInventory:
+    entries = sorted([t.name, t.dtype, list(t.shape)] for t in tensors)
+    encoded = json.dumps(entries, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    return WeightInventory(len(entries), hashlib.sha256(encoded).hexdigest())
+
+
+def weight_inventory(directory: Path) -> WeightInventory:
+    """``directory`` の重み (1 ファイルでも分割形式でも) の一覧の指紋。header だけを読む。"""
+    _, located, _ = _read_weights(Path(directory))
+    return _inventory_of(t for _, t in located.values())
+
+
+def verify_hf_weights(directory: Path, repo_id: str) -> None:
+    """``directory`` の重みの一覧が ``repo_id`` (``-hf`` の repo) の既知の一覧と一致することを確かめる。
+
+    一致しなければ :class:`CheckpointConversionError`: tensor が欠けている、余計な tensor がある、shape /
+    dtype が違う (別の大きさのモデルの重み)、header が壊れている、一覧を知らない repo。
+    ファイルが揃っていること (manifest) では、重みが model として使えることは分からない。
+    """
+    expected = KNOWN_WEIGHTS.get(repo_id)
+    if expected is None:
+        raise CheckpointConversionError(f"重みの一覧を知らない repo: {repo_id}")
+    actual = weight_inventory(directory)
+    if actual != expected:
+        raise CheckpointConversionError(
+            f"重みの一覧が {repo_id} と一致しない: {directory} "
+            f"(tensor {actual.tensors} 個 / 期待 {expected.tensors} 個、指紋 {actual.digest[:12]} / 期待 {expected.digest[:12]})"
+        )
 
 
 def _same_bytes(a_shard: _Shard, a: _Tensor, b_shard: _Shard, b: _Tensor) -> bool:
@@ -203,16 +392,15 @@ def convert_weights(source: Path, payload: Path) -> List[str]:
 
     単一ファイル (``model.safetensors``) はそのまま、分割形式 (index + shard) は同じ shard 名で書き、
     index の ``weight_map`` も付け替える。``lm_head`` は埋め込みと同じことを確かめてから外す。
+    元の重みは :func:`_read_weights` で確かめてから読む (場所、header、index との対応)。
+
+    書いた重みが ``-hf`` の model の重みとして**過不足ない**かは、ここでは見ない。呼び出し側が
+    :func:`verify_hf_weights` で確かめてから正本にする (:func:`legacy_model_layouts.convert_legacy_dir`
+    の ``verify``)。
     """
     source = Path(source)
     payload = Path(payload)
-    shards = [_read_shard(path) for path in _source_shards(source)]
-    located: Dict[str, Tuple[_Shard, _Tensor]] = {}
-    for shard in shards:
-        for t in shard.tensors:
-            if t.name in located:
-                raise CheckpointConversionError(f"同じ名前の重みが 2 つある: {t.name}")
-            located[t.name] = (shard, t)
+    shards, located, sharded = _read_weights(source)
 
     if _TIED_LM_HEAD in located:
         if _EMBED_TOKENS not in located:
@@ -236,11 +424,13 @@ def convert_weights(source: Path, payload: Path) -> List[str]:
         ]
         if not tensors:
             continue  # lm_head だけの shard (index からも外れる)
-        total_size += _write_shard(shard, tensors, payload / shard.path.name)
-        written.append(shard.path.name)
-        weight_map.update({t.name: shard.path.name for t in tensors})
+        destination = payload / shard.name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        total_size += _write_shard(shard, tensors, destination)
+        written.append(shard.name)
+        weight_map.update({t.name: shard.name for t in tensors})
 
-    if (source / _INDEX_NAME).is_file():
+    if sharded:
         index = {"metadata": {"total_size": total_size}, "weight_map": dict(sorted(weight_map.items()))}
         (payload / _INDEX_NAME).write_text(json.dumps(index, indent=2) + "\n", encoding="utf-8")
         written.append(_INDEX_NAME)

@@ -1067,13 +1067,16 @@ class TestShardedMigration:
 class TestConvertLegacyDir:
     """形式の違う旧版の repo から変換して正本を作る (#471)。枠組みは ``migrate_dir`` と同じ:
     候補の順、``accepts`` で絞る、manifest (``source="converted"``) → publish の後にだけ root の中の
-    旧側を消す、root の外は消さない、正本があれば旧側を消すだけ。"""
+    旧側を消す、root の外は消さない、正本があれば旧側を消すだけ。
+
+    旧側を消すのは ``verify`` を通った正本があるときだけ (PR #527 レビュー): 変換した payload は publish の
+    前に、既にある正本は旧側を消す前に ``verify`` を通す。"""
 
     OLD_REPO = "org/model-old"
     OLD_DIR = "org--model-old"
     OLD_FILES = {"config.json": b'{"old": true}', "weights.bin": b"o" * 16}
 
-    def _convert(self, models_root, cache_root, *, convert=None, accepts=None, calls=None):
+    def _convert(self, models_root, cache_root, *, convert=None, accepts=None, calls=None, verify=None):
         def default_convert(source: Path, payload: Path) -> None:
             if calls is not None:
                 calls.append(source)
@@ -1091,6 +1094,7 @@ class TestConvertLegacyDir:
             required=REQUIRED,
             accepts=accepts or (lambda d: (d / "weights.bin").is_file()),
             convert=convert or default_convert,
+            verify=verify or (lambda d: None),
             legacy_names=(self.OLD_DIR,),
         )
 
@@ -1179,6 +1183,73 @@ class TestConvertLegacyDir:
 
         assert self._convert(models_root, cache_root, convert=incomplete) is None
         assert old.is_dir() and not (models_root / DEST).exists()
+
+    def test_payload_that_fails_verify_is_not_published_and_keeps_the_old_copy(self, roots):
+        """必要ファイルが揃っていても、``verify`` を通らない payload (重みが欠けている、など) は正本にしない。
+        正本にしていないので旧側も消さない — 消すと、実ロードで欠損が分かったときに戻せない。"""
+        models_root, cache_root = roots
+        old = write_repo_dir(models_root / self.OLD_DIR, self.OLD_FILES, repo_id=self.OLD_REPO)
+        verified: list[tuple[Path, bool]] = []
+
+        def refuse(directory: Path) -> None:
+            verified.append((directory, (models_root / DEST).exists()))
+            raise RuntimeError("重みが足りない")
+
+        assert self._convert(models_root, cache_root, verify=refuse) is None
+        ((payload, destination_existed),) = verified
+        assert payload.parent == cache_root / "downloads" and not destination_existed, "publish の前に payload を確かめる"
+        assert not (models_root / DEST).exists(), "確かめられない payload を正本にしない"
+        assert ms.validate_repo_dir(old, repo_id=self.OLD_REPO) is not None, "旧側は無傷"
+        assert not [p for p in (cache_root / "downloads").iterdir() if ".convert-" in p.name], "payload を残さない"
+
+    def test_verify_failure_tries_the_next_candidate(self, roots):
+        models_root, cache_root = roots
+        snapshot = write_hub_snapshot(cache_root / "huggingface" / "hub", self.OLD_REPO, {**self.OLD_FILES, "weights.bin": b"bad"})
+        old = write_repo_dir(models_root / self.OLD_DIR, self.OLD_FILES, repo_id=self.OLD_REPO)
+
+        def verify(directory: Path) -> None:
+            if (directory / "model.bin").read_bytes() == b"bad":
+                raise RuntimeError("重みが足りない")
+
+        manifest = self._convert(models_root, cache_root, verify=verify)
+
+        assert manifest is not None and manifest.source == "converted"
+        assert (models_root / DEST / "model.bin").read_bytes() == b"o" * 16, "2 つ目の候補から作った"
+        assert not snapshot.exists() and not old.exists(), "正本が確定したら旧版は全部消す"
+
+    def test_existing_destination_that_fails_verify_keeps_the_old_copies(self, roots):
+        """正本が既にあっても、``verify`` を通らなければ旧側を消さない (ファイルが揃っているだけでは消さない)。
+        正本がロードに失敗して無効化されたら、次のロードで旧側から変換し直せる。"""
+        models_root, cache_root = roots
+        write_repo_dir(models_root / DEST, FILES, repo_id=REPO)
+        old = write_repo_dir(models_root / self.OLD_DIR, self.OLD_FILES, repo_id=self.OLD_REPO)
+        snapshot = write_hub_snapshot(cache_root / "huggingface" / "hub", self.OLD_REPO, self.OLD_FILES)
+        calls: list[Path] = []
+
+        def refuse(directory: Path) -> None:
+            assert directory == models_root / DEST
+            raise RuntimeError("重みが足りない")
+
+        manifest = self._convert(models_root, cache_root, calls=calls, verify=refuse)
+
+        assert calls == [], "正本があれば変換しない"
+        assert manifest is not None and manifest.source == "download", "正本はそのまま返す (ロードは呼び出し側が試す)"
+        assert old.is_dir() and snapshot.is_dir(), "確かめられない正本を根拠に旧側を消さない"
+
+        ms.invalidate_manifest(models_root / DEST, reason="load failed")
+
+        manifest = self._convert(models_root, cache_root, calls=calls)
+
+        assert calls == [snapshot] and manifest is not None and manifest.source == "converted", "旧側から作り直せる"
+
+    def test_existing_destination_without_old_copies_is_not_verified(self, roots):
+        models_root, cache_root = roots
+        write_repo_dir(models_root / DEST, FILES, repo_id=REPO)
+
+        def unexpected(directory: Path) -> None:
+            raise AssertionError("消すものが無ければ確かめない")
+
+        assert self._convert(models_root, cache_root, verify=unexpected) is not None
 
     def test_external_cache_is_converted_by_reading_only(self, roots, external):
         models_root, cache_root = roots
