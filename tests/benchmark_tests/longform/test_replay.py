@@ -2,7 +2,8 @@
 
 モデルは読み込まず、時計も差し替える (待たずに、時刻を進めるだけ)。CLI の realtime と同じ部品
 (StreamTranscriber、EnergyGate、confidence filter、短い結果の結合) を通ることと、発話と字幕の照合、時刻の記録と
-集計を確かめる。
+集計を確かめる。途中結果ありで流したとき (#528) は、ASR を確定と途中結果に分けて記録し、確定の区間が途中結果なしと
+変わらないことを確かめる。
 """
 
 from __future__ import annotations
@@ -25,6 +26,8 @@ from benchmarks.longform.replay import (  # noqa: E402
     Caption,
     ClockedFileSource,
     _check_supported,
+    _RecordingVAD,
+    _TimedEngine,
     _utterance_summary,
     match_utterances,
     reference_utterances,
@@ -294,6 +297,9 @@ def test_replay_measures_from_the_end_of_each_reference_utterance(tmp_path: Path
     assert len(record["audio_sha256"]) == 64 and record["engine_name"] == "scripted"
     assert record["timing_env"]["device"] == "cpu" and "platform" in record["timing_env"]
     assert record["tail_silence_sec"] == replay.TAIL_SILENCE_SEC and realtime_parts.engine.cleaned
+    # 既定は CLI の realtime と同じく途中結果を受け取らない。途中結果の項目は足さない (#528)
+    assert record["interim"] is False and "interim_engine_calls" not in record and "interims" not in record
+    assert len(record["engine_calls"]) == realtime_parts.engine.calls == 3
     # 1 語の "yes" は保留され、次の字幕とまとめて出る (字幕は 2 つ)。どれも音声が尽きる前に出た
     assert len(record["asr_done"]) == 3 and len(record["shown"]) == 2
     assert not any(row[3] for row in record["asr_done"] + record["shown"])
@@ -311,9 +317,12 @@ def test_replay_measures_from_the_end_of_each_reference_utterance(tmp_path: Path
     total = summary["total"]["utterances"]["clear"]
     assert (total["targets"], total["matched"], total["within"]["2"]) == (2, 2, 1.0)
     assert summary["mixed"] == [] and summary["timing_env"]["device"] == "cpu"
-    assert summary["settings_id"] == record["settings_id"]
+    assert summary["settings_id"] == record["settings_id"] and summary["interim"] is False
+    assert summary["videos"]["S99"]["interim"] is None and summary["total"]["interim"] is None
+    assert summary["total"]["final_asr"]["calls"] == 3 and summary["total"]["final_asr"]["per_call_sec"]["p50"] == 0.5
     md = (dest / "summary.md").read_text(encoding="utf-8")
     assert "## 参照発話区間の終わり → 確定字幕の出力 (秒)" in md and "| S99 | 重ならない | 2 | 2 | 0 | 0 | 0 | 0 |" in md
+    assert "## 途中結果" not in md and "(途中結果あり)" not in md
 
     # 別の装置で流した音声が混ざれば、全体の値は出さず、音声ごとの行だけを出す (PR #525 F2)
     other = dict(record, audio_id="S98", timing_env={**record["timing_env"], "device": "cuda"})
@@ -439,6 +448,159 @@ def test_data_without_reference_times_gets_the_diagnostics_only(tmp_path: Path, 
         assert summary["videos"]["REPLAYREPLA"]["estimate_unavailable"] == reason
     file_record.write_text("{", encoding="utf-8")
     assert summarize_replay(run_dir, [video])["videos"]["REPLAYREPLA"]["estimate_unavailable"] == "unreadable"
+
+
+def _interim_vad(monkeypatch):
+    """途中結果を出す VAD (発話が 0.5 秒続くたびに、発話の始めからの区間を渡す)。"""
+    from livecap_cli.vad import VADConfig, VADProcessor
+
+    def vad_processor(language, backend, engine=None):
+        config = VADConfig(
+            threshold=0.5, min_silence_ms=300, speech_pad_ms=64, interim_min_duration_ms=500, interim_interval_ms=0,
+        )
+        return VADProcessor(config=config, backend=LoudBackend())
+
+    monkeypatch.setattr(cli, "_get_vad_processor", vad_processor)
+
+
+def test_interim_replay_splits_the_asr_into_final_and_interim(tmp_path: Path, realtime_parts, monkeypatch) -> None:
+    """途中結果ありで流すと (GUI と同じく on_interim を登録)、ASR を確定と途中結果に分けて残し、受け取った途中結果の
+    時刻と区間を残す (文は残さない)。確定の区間は途中結果なしと同じで、summary はそれを照らす (#528)。"""
+    _interim_vad(monkeypatch)
+    audio_dir = tmp_path / "audio"
+    audio_dir.mkdir()
+    duration = _tone_and_silence(audio_dir / "REPLAYREPLA.wav", [("tone", 2.0), ("silence", 2.0), ("tone", 2.0)])
+    video = Yodas2Video("REPLAYREPLA", "test", "1", duration, "other", (), -20.0, "ja000", "00000001", ())
+    spec = EngineSpec("qwen3asr")
+    clock = realtime_parts.clock
+    engine = realtime_parts.engine
+    engine.texts = ["this is a long caption"]  # 文は音声によらないので、途中結果の ASR の回数で確定の文が変わらない
+    run_dir = tmp_path / "out" / spec.label
+
+    records = {}
+    for interim in (False, True):
+        engine.calls = 0
+        dest = replay_videos(
+            spec, [video], dataset=YODAS2, audio_dir=audio_dir, out_dir=tmp_path / "out", device="cpu",
+            interim=interim, clock=clock, sleep=clock.sleep,
+        )
+        assert dest == replay.replay_dir(run_dir, interim) == run_dir / ("replay-interim" if interim else "replay")
+        records[interim] = json.loads((dest / "REPLAYREPLA.json").read_text(encoding="utf-8"))
+        records[interim]["engine_total"] = engine.calls
+    off, on = records[False], records[True]
+
+    assert off["interim"] is False and "interims" not in off and off["engine_total"] == len(off["engine_calls"]) == 2
+    assert on["interim"] is True
+    # 途中結果の ASR は確定と分けて残す。確定の ASR の回数と、渡した音声の長さは途中結果なしと同じ
+    interim_calls = on["interim_engine_calls"]
+    assert len(interim_calls) >= 4 and on["engine_total"] == len(on["engine_calls"]) + len(interim_calls)
+    assert [row[2] for row in on["engine_calls"]] == [row[2] for row in off["engine_calls"]]
+    assert all(row[1] - row[0] == pytest.approx(0.5) for row in interim_calls)
+    # 途中結果の音声は発話の始めからで、確定の区間より短い
+    assert max(row[2] for row in interim_calls) < min(row[2] for row in on["engine_calls"])
+    # 受け取った途中結果 (受け取った時刻, 区間の始め, 区間の終わり): ASR のすぐあとに受け取る。文は残さない
+    assert len(on["interims"]) == len(interim_calls)
+    for (received, start, end), (_, asr_end, _) in zip(on["interims"], interim_calls):
+        assert received == asr_end and start < end and received - end >= 0.5
+    assert "caption" not in json.dumps(on)
+    # 確定の区間 (ASR と filter が終わった区間・受け取った字幕) の時刻は、途中結果なしと同じ。受け取った時刻は遅れる
+    assert [row[1:3] for row in on["asr_done"]] == [row[1:3] for row in off["asr_done"]]
+    assert [row[1:3] for row in on["shown"]] == [row[1:3] for row in off["shown"]]
+    assert on["max_lag_sec"] > off["max_lag_sec"]
+
+    summary = summarize_replay(run_dir, [video], interim=True)
+    assert summary["interim"] is True and summary["mixed"] == []
+    row = summary["videos"]["REPLAYREPLA"]["interim"]
+    n = len(interim_calls)
+    assert row["interim_asr"]["calls"] == row["received"] == n
+    assert row["interim_asr_share"] == pytest.approx(n / (n + 2), abs=1e-4)
+    assert row["interim_asr"]["per_call_sec"] == {"p50": 0.5, "p95": 0.5, "max": 0.5}
+    assert row["lag_sec"]["p50"] >= 0.5
+    assert row["finals_same_as_without_interim"] is True and row["finals_check_unavailable"] is None
+    assert summary["total"]["interim"]["finals_same_as_without_interim"] is True
+    assert summary["total"]["interim"]["received"] == n and summary["total"]["final_asr"]["calls"] == 2
+    interim_dir = replay.replay_dir(run_dir, True)
+    md = (interim_dir / "summary.md").read_text(encoding="utf-8")
+    assert md.startswith("# 実時間で流した結果: `qwen3asr` (途中結果あり)")
+    assert "## 途中結果 (GUI など `on_interim` を登録する使い方)" in md and f"| REPLAYREPLA | 2 | 1.0 |" in md
+    assert "| 一致 |" in md and "途中結果の ASR は「途中結果」の節に分けて出す" in md
+    # 途中結果なしの summary は、途中結果ありの記録を読まない
+    assert summarize_replay(run_dir, [video])["interim"] is False
+
+    # 途中結果なしの記録と確定の区間が違えば「違う」。照らせない記録とは照らさず、理由を出す
+    baseline = replay.replay_dir(run_dir) / "REPLAYREPLA.json"
+    changed = dict(off, asr_done=[[*row[:2], row[2] + 0.1, row[3]] for row in off["asr_done"]])
+    for record, same, reason in (
+        (changed, False, None),
+        ({**off, "code": {"commit": "0" * 40, "dirty": False}}, None, "other_code"),
+        ({**off, "settings_id": "0" * 16}, None, "other_settings"),
+        ({**off, "interim": True}, None, "not_without_interim"),
+    ):
+        baseline.write_text(json.dumps(record), encoding="utf-8")
+        row = summarize_replay(run_dir, [video], interim=True)["videos"]["REPLAYREPLA"]["interim"]
+        assert (row["finals_same_as_without_interim"], row["finals_check_unavailable"]) == (same, reason)
+    assert "| **違う** |" not in (interim_dir / "summary.md").read_text(encoding="utf-8")
+    baseline.write_text(json.dumps(changed), encoding="utf-8")
+    summary = summarize_replay(run_dir, [video], interim=True)
+    assert summary["total"]["interim"]["finals_same_as_without_interim"] is False
+    assert "| **違う** |" in (interim_dir / "summary.md").read_text(encoding="utf-8")
+    baseline.unlink()
+    row = summarize_replay(run_dir, [video], interim=True)["videos"]["REPLAYREPLA"]["interim"]
+    assert row["finals_check_unavailable"] == "no_record"
+    assert "途中結果なしで流した記録が無い" in (interim_dir / "summary.md").read_text(encoding="utf-8")
+
+    # 途中結果の有無が違う記録は、まとめて集計しない
+    (interim_dir / "REPLAYREPLB.json").write_text(json.dumps(dict(off, audio_id="REPLAYREPLB")), encoding="utf-8")
+    both = [video, replace(video, audio_id="REPLAYREPLB")]
+    summary = summarize_replay(run_dir, both, interim=True)
+    assert summary["mixed"] == ["interim"] and summary["interim"] is None
+    assert all(value is None for value in summary["total"].values())
+    md = (interim_dir / "summary.md").read_text(encoding="utf-8")
+    assert "音声ごとに測った条件が違う (interim)" in md and "途中結果を受け取ったかどうかが、音声ごとに違う" in md
+    assert "| REPLAYREPLA |" in md and "**全体**" not in md
+
+
+def test_the_asr_is_told_final_or_interim_by_the_segment_the_vad_returned() -> None:
+    """engine に渡された音声は、VAD が返した区間の配列そのものかで照らす (長さでは照らさない)。照らせなければ数える。"""
+    from livecap_cli.vad import VADSegment
+
+    final = VADSegment(audio=np.zeros(1600, np.float32), start_time=0.0, end_time=0.1, is_final=True)
+    interim = VADSegment(audio=np.zeros(1600, np.float32), start_time=1.0, end_time=1.1, is_final=False)
+    returned = [[final, interim], []]
+    vad = _RecordingVAD(SimpleNamespace(
+        process_chunk=lambda audio, rate: returned.pop(0), finalize=lambda: None, current_time=1.1,
+    ))
+    assert vad.process_chunk(np.zeros(1600, np.float32), RATE) == [final, interim]
+    assert vad.current_time == 1.1  # ほかは VAD そのものに渡す
+    assert vad.segment_of(final.audio) is final and vad.segment_of(interim.audio) is interim
+    assert vad.segment_of(final.audio.copy()) is None  # 同じ長さ・同じ中身でも、別の配列は照らさない
+
+    clock = FakeClock()
+    timed = _TimedEngine(ScriptedEngine(clock, 0.5, ["x"]), clock, vad.segment_of)
+    timed.transcribe(interim.audio, RATE)
+    timed.transcribe(final.audio, RATE)
+    assert timed.interim_calls == [(100.0, 100.5, 0.1)] and timed.calls == [(100.5, 101.0, 0.1)]
+    assert timed.last_span == (0.0, 0.1) and timed.unmatched == 0
+    timed.transcribe(final.audio.copy(), RATE)
+    assert timed.unmatched == 1 and len(timed.calls) == 1
+    # 次に区間を返せば、前の区間は照らさない
+    assert vad.process_chunk(np.zeros(1600, np.float32), RATE) == [] and vad.segment_of(final.audio) is None
+
+
+def test_replay_stops_when_the_asr_cannot_be_told_final_or_interim(tmp_path: Path, realtime_parts, monkeypatch) -> None:
+    """engine に、VAD が返した区間ではない音声が渡されたら (製品の作りが変わった)、記録を書かずに止める。"""
+    audio_dir = tmp_path / "audio"
+    audio_dir.mkdir()
+    _tone_and_silence(audio_dir / "REPLAYREPLA.wav", [("tone", 1.0), ("silence", 1.0)])
+    video = Yodas2Video("REPLAYREPLA", "test", "1", 2.0, "other", (), -20.0, "ja000", "00000001", ())
+    monkeypatch.setattr(_RecordingVAD, "segment_of", lambda self, audio: None)
+    with pytest.raises(RuntimeError, match="cannot be told apart"):
+        replay_videos(
+            EngineSpec("qwen3asr"), [video], dataset=YODAS2, audio_dir=audio_dir, out_dir=tmp_path / "out",
+            device="cpu", clock=realtime_parts.clock, sleep=realtime_parts.clock.sleep,
+        )
+    assert not (tmp_path / "out" / "qwen3asr" / "replay" / "REPLAYREPLA.json").exists()
+    assert realtime_parts.engine.cleaned
 
 
 def test_replay_refuses_parts_the_cli_realtime_does_not_build_by_default() -> None:

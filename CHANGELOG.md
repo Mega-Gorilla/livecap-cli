@@ -51,8 +51,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 | YODAS2 から作る長尺の評価データについて、元のデータの問題点と、手を加えた内容・残る限界を説明する文書を追加 | Documentation | [#488] |
 | 較正の script の `--help` が落ちる問題を修正 — `sweep` は常に落ち、`gen_mixed_noisy_speech` は日本語 Windows で出力をリダイレクトすると落ちていた | Fixed | [#338] |
 | ReazonSpeech の confidence filter の説明にあった数字を訂正 — 既定 `-0.40` で話し声を誤って捨てる率は 3.86% (「5.4%」と書いていた。5.4% は採用しなかった `-0.37` の値)。以前の既定 `-0.20` の 42.5% は同じ corpus の値で、その根拠を Phase 2 report に載せた | Documentation | [#334] |
+| **長尺の実時間のリプレイ (`python -m benchmarks.longform replay`) で、途中結果を受け取る使い方 (GUI) の負荷を測れるようにした** — `--interim` で `on_interim` を登録して流し、ASR の回数と時間を確定と途中結果に分け、途中結果の遅れを残す。確定の区間が途中結果なしと同じかも照らす。既定 (付けない) の動きは今と同じ | Added | [#528] |
 
 ### Added
+
+#### 長尺の実時間のリプレイで、途中結果を受け取る使い方の負荷を測れるようにした ([#528])
+
+- **Before**: `python -m benchmarks.longform replay` は CLI の realtime と同じく `on_interim` を登録せずに流すので、[#360] のあとは途中結果の ASR が動かない。GUI は `on_interim` を登録するが、その使い方で確定字幕がどれだけ遅れ、入力がどれだけ溜まるかを CLI の repo だけでは測れなかった。ASR の記録 (`engine_calls`) も 1 種類だけだった
+- **After**: `replay --interim` で、GUI と同じく途中結果を受け取って流す。結果は同じ label の `replay-interim/` に書き、途中結果なしの `replay/` と並べて比べる。ASR を確定 (`engine_calls`) と途中結果 (`interim_engine_calls`) に分けて残し (engine に渡された音声が、VAD の返したどの区間の配列かで決める。照らせなければ記録を書かずに止める)、受け取った途中結果は受け取った時刻と区間の時刻だけを残す (`interims`。文は残さない)。`summary.md` の「途中結果」の節に、確定と途中結果の ASR の回数・合計秒・1 回の時間 (P50・P95・最長)、ASR の時間のうち途中結果の割合、受け取った途中結果の数、途中結果の遅れ (途中結果の区間の終わりから受け取るまで) を出す。同じ設定・同じ音声・同じコード・同じ環境で途中結果なしで流した記録があれば、確定した区間 (ASR と filter が終わった区間と、受け取った字幕) の時刻が一致するかを出す。記録と `summary.json` に途中結果の有無 (`interim`) を持たせ、有無の違う記録は全体の値にまとめない (`mixed` に `interim` を出す)。`summary.json` の音声ごとと全体に、確定の ASR の回数と時間 (`final_asr`) も足した
+- **Migration**: none。`--interim` を付けないときの流し方と記録の項目は今と同じ (記録に `interim: false` が増える)。途中結果の有無を残す前の記録は、途中結果なしとして集計する
+- **Details**: [#528]
 
 #### Qwen3-ASR 1.7B を `qwen3asr_large` として追加 ([#470])
 
@@ -3614,6 +3622,7 @@ print(result.to_srt_entry(index=1))
 [#503]: https://github.com/Mega-Gorilla/livecap-cli/issues/503
 [#511]: https://github.com/Mega-Gorilla/livecap-cli/issues/511
 [#518]: https://github.com/Mega-Gorilla/livecap-cli/issues/518
+[#528]: https://github.com/Mega-Gorilla/livecap-cli/issues/528
 [#454]: https://github.com/Mega-Gorilla/livecap-cli/issues/454
 [#455]: https://github.com/Mega-Gorilla/livecap-cli/issues/455
 [#456]: https://github.com/Mega-Gorilla/livecap-cli/issues/456
