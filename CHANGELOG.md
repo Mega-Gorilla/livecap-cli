@@ -49,6 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 | 開発: Claude Code のセッションを git worktree で並べて動かす手順を `CLAUDE.md` に書き、`.worktreeinclude` と `.gitignore` を整えた | Documentation | — |
 | 開発: Linux の GPU runner (Ubuntu-Desktop) の手引きを、linger を有効にした運用 (電源投入時に runner と Desktop Commander が起動する) に合わせた | Documentation | — |
 | YODAS2 から作る長尺の評価データについて、元のデータの問題点と、手を加えた内容・残る限界を説明する文書を追加 | Documentation | [#488] |
+| 較正の script の `--help` が落ちる問題を修正 — `sweep` は常に落ち、`gen_mixed_noisy_speech` は日本語 Windows で出力をリダイレクトすると落ちていた | Fixed | [#338] |
 | ReazonSpeech の confidence filter の説明にあった数字を訂正 — 既定 `-0.40` で話し声を誤って捨てる率は 3.86% (「42.5% から 5.4% に改善」と書いていた。5.4% は採用しなかった `-0.37` の値) | Documentation | [#334] |
 
 ### Added
@@ -263,6 +264,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Details**: [#471]
 
 ### Fixed
+
+#### 較正の script の `--help` が落ちる問題を修正 ([#338])
+
+- **Before**: `python -m benchmarks.confidence_calibration.sweep --help` が `ValueError: unsupported format character` で落ちた (help の `%LOCALAPPDATA%` を、argparse が `%` 書式として展開する)。`gen_mixed_noisy_speech --help` は、日本語 Windows で出力をリダイレクトすると `UnicodeEncodeError` で落ちた (説明文に cp932 に無い `≤` があった)
+- **After**: どちらも表示できる。`sweep` の `--engine` の説明に `qwen3asr_large` を足した
+- **追加**: 較正の script 9 本すべてについて、`--help` が終了コード 0 で出て、cp932 で表せることを確かめるテスト (`tests/benchmark_tests/confidence_calibration/test_cli_help.py`)
+- **Migration**: なし。書き起こしと filter の動作は変わらない
 
 #### WhisperS2T で、長い区間の書き起こしの後ろが黙って消えていた問題を修正し、WhisperS2T の VAD を使わないようにした ([#518])
 
