@@ -23,8 +23,9 @@
   (:data:`KNOWN_WEIGHTS`) と一致することを :func:`verify_hf_weights` で確かめる。必要な tensor が欠けた
   重みや、別の大きさのモデルの重みを ``-hf`` の正本にしない
 
-候補の探索・lock・manifest・publish・旧側の削除は :func:`legacy_model_layouts.convert_legacy_dir`
-(旧配置の取り込みと同じ枠組み)。
+候補の探索・lock・manifest・publish は :func:`legacy_model_layouts.convert_legacy_dir` (旧配置の
+取り込みと同じ枠組み)。元の配置は、engine が ``-hf`` の正本を実際にロードできた後に
+:func:`legacy_model_layouts.remove_converted_sources` で消す。
 """
 
 from __future__ import annotations
@@ -117,13 +118,13 @@ class WeightInventory:
     digest: str
 
 
-#: ``-hf`` の repo の重みの一覧。変換した重みと、旧側を消す根拠にする ``-hf`` の正本は、これと一致する
-#: ものだけを「使える」とみなす (:func:`verify_hf_weights`)。
+#: ``-hf`` の repo の重みの一覧。変換した重みは、これと一致するものだけを正本にする
+#: (:func:`verify_hf_weights`)。
 #:
 #: 公式の ``-hf`` repo の safetensors の header から取った (0.6B: commit ``7f1569a``、1.7B: commit
 #: ``bcd2b5b``)。指紋はファイルの分け方に依らないので、公式が 1 ファイルで配る 1.7B と、非 ``-hf`` の
 #: 2 分割を変換した 1.7B は同じ値になる (実モデルで確かめた、PR #527)。``-hf`` の repo の重みの構成が
-#: 変わったら、ここに足すまでは変換せずに download し、旧側も消さない
+#: 変わったら、ここに足すまでは変換せずに download する
 KNOWN_WEIGHTS: Dict[str, WeightInventory] = {
     "Qwen/Qwen3-ASR-0.6B-hf": WeightInventory(
         611, "b39ae78a1305c3a07ccdaec886ac85adf3f59e7642f93c87f89aa615ee9dab63"
@@ -277,7 +278,7 @@ def _read_weights(directory: Path) -> Tuple[List[_Shard], Dict[str, Tuple[_Shard
     返すのは (shard の一覧、tensor 名 → (shard, tensor)、分割形式か)。確かめること:
 
     * shard 名は :func:`model_store.shards_of_index` の規則 (絶対 path・``..``・dir の外は不可)
-    * 実体は ``directory`` の中か、hub の snapshot (``snapshots/<sha>/``) なら同じ repo の ``blobs/`` の中
+    * index と重みの実体は ``directory`` の中か、hub の snapshot (``snapshots/<sha>/``) なら同じ repo の ``blobs/`` の中
       (hub は snapshot から ``../../blobs/<hash>`` への symlink を張る)
     * 各 shard の header (:func:`_read_shard`)、同じ名前の tensor が 2 つ無いこと
     * 分割形式では、index の ``weight_map`` が shard の中身と一致すること
@@ -288,10 +289,11 @@ def _read_weights(directory: Path) -> Tuple[List[_Shard], Dict[str, Tuple[_Shard
     index = directory / _INDEX_NAME
     weight_map: Optional[Dict[str, str]] = None
     if index.is_file():
-        names = shards_of_index(index)
+        real_index = _weight_path(directory, _INDEX_NAME, tuple(roots))  # index 自身も shard と同じ場所の規則
+        names = shards_of_index(real_index)
         if names is None:
             raise CheckpointConversionError(f"index が読めないか、dir の外を指している: {index}")
-        weight_map = json.loads(index.read_text(encoding="utf-8"))["weight_map"]
+        weight_map = json.loads(real_index.read_text(encoding="utf-8"))["weight_map"]
     elif (directory / _SINGLE_NAME).is_file():
         names = (_SINGLE_NAME,)
     else:

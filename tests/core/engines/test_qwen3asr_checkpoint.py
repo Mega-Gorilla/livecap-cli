@@ -294,6 +294,36 @@ class TestSourceIsCheckedBeforeReading:
         assert written == ["model.safetensors"], "書き出す名前は snapshot の中の名前 (blob の hash ではない)"
         assert set(safetensors_numpy.load_file(tmp_path / "out" / "model.safetensors")) == EXPECTED_NAMES
 
+    def _sharded_non_hf_files(self) -> dict:
+        tensors = list(non_hf_qwen3asr_weights().items())
+        shards = {"model-00001-of-00002.safetensors": dict(tensors[:4]), "model-00002-of-00002.safetensors": dict(tensors[4:])}
+        weight_map = {name: shard for shard, part in shards.items() for name in part}
+        return {
+            "config.json": NON_HF_QWEN3ASR_CONFIG,
+            "model.safetensors.index.json": json.dumps({"metadata": {}, "weight_map": weight_map}).encode(),
+            **{name: safetensors_bytes(part) for name, part in shards.items()},
+        }
+
+    def test_sharded_hub_snapshot_symlinked_to_its_blobs_is_converted(self, tmp_path):
+        """index も shard も ``blobs/`` への symlink (本物の hub の 1.7B の形)。"""
+        snapshot = write_hub_snapshot(tmp_path / "hub", "Qwen/Qwen3-ASR-1.7B", self._sharded_non_hf_files(), symlink_blobs=True)
+
+        written = ck.convert_weights(snapshot, tmp_path / "out")
+
+        assert written == ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors", "model.safetensors.index.json"]
+        assert ck.weight_inventory(tmp_path / "out").tensors == len(EXPECTED_NAMES)
+
+    def test_index_symlinked_outside_the_dir_is_refused(self, tmp_path):
+        """index 自身も、shard と同じ「実体は dir の中」の規則を通す。"""
+        files = self._sharded_non_hf_files()
+        index = files.pop("model.safetensors.index.json")
+        source = _write(tmp_path / "old", files)
+        outside = _write(tmp_path / "outside", {"index.json": index})
+        symlink_or_skip(outside / "index.json", source / "model.safetensors.index.json")
+
+        with pytest.raises(ck.CheckpointConversionError, match="dir の外"):
+            ck.convert_weights(source, tmp_path / "out")
+
     def test_hub_snapshot_symlinked_outside_its_repo_is_refused(self, tmp_path):
         outside = _write(tmp_path / "outside", {"x.safetensors": safetensors_bytes(non_hf_qwen3asr_weights())})
         snapshot = write_hub_snapshot(tmp_path / "hub", "Qwen/Qwen3-ASR-0.6B", {"config.json": NON_HF_QWEN3ASR_CONFIG})

@@ -29,11 +29,12 @@ production の経路::
 
 * 以前の非 ``-hf`` 版 (0.3.0 の正本 ``Qwen--Qwen3-ASR-0.6B``、0.2.0 の hub snapshot、0.1.0 の
   既定 HF cache) は、重みを再ダウンロードせずに ``-hf`` の正本へ変換する (#471)。``-hf`` の repo
-  からは config 類だけを取る。変換できたら root の中の元を消す (root の外は消さない)。変換できなければ
-  何も消さずに ``-hf`` を download する
-* 元を消すのは、``-hf`` の正本の重みの一覧が既知の一覧と一致するときだけ (PR #527 レビュー)。tensor が
-  欠けた重み・別の大きさのモデルの重みは正本にせず、「ファイルが揃っているだけ」の ``-hf`` の正本を
-  根拠に元を消さない
+  からは config 類だけを取る。変換できなければ ``-hf`` を download する
+* 変換した重みは、一覧が既知の一覧と一致するときだけ正本にする (PR #527 レビュー)。tensor が欠けた
+  重み・別の大きさのモデルの重みは正本にしない
+* root の中の元を消すのは、``-hf`` の正本を **disk から実際にロードできた後**だけ (root の外は消さない)。
+  config / tokenizer / processor が読めない、重みが model と対応しない、などでロードに失敗したら元を
+  残し、次のロードで元から変換し直す。memory cache から返したロードでは消さない
 * 同じモデルを同時にロードしても、config 類の置き場を互いに消さない (置き場の作成・コピー・削除は
   正本の lock の中)
 
@@ -244,7 +245,8 @@ class TestCacheHit:
         assert not _engine()._is_model_cached(managed.destination)
 
     def test_previous_non_hf_dir_is_not_used_as_is(self, managed):
-        """非 ``-hf`` の形式ではない旧 dir (変換できない) は ``-hf`` の正本として使わず、消しもしない (#471)。"""
+        """非 ``-hf`` の形式ではない旧 dir (変換できない) は ``-hf`` の正本として使わない (#471)。``-hf`` を
+        取得してロードできた後は、旧 dir は二重保持なので消す。"""
         previous = managed.models_root / "Qwen--Qwen3-ASR-0.6B"
         write_repo_dir(previous, {"config.json": b"{}", "model.safetensors": b"o" * 64}, repo_id="Qwen/Qwen3-ASR-0.6B")
         fake = _fake()
@@ -255,8 +257,8 @@ class TestCacheHit:
         assert "allow_patterns" not in call, "変換できる形ではないので config も取らず、-hf を丸ごと取得する"
         (target,), _ = managed.from_pretrained.call_args
         assert Path(target) == managed.destination
-        assert ms.validate_repo_dir(previous, repo_id="Qwen/Qwen3-ASR-0.6B") is not None, "旧 dir は無傷"
-
+        assert (managed.destination / "model.safetensors").read_bytes() == REPO_FILES["model.safetensors"]
+        assert not previous.exists()
 
 NON_HF_REPO = "Qwen/Qwen3-ASR-0.6B"
 NON_HF_DIR = "Qwen--Qwen3-ASR-0.6B"
@@ -285,9 +287,9 @@ class _ConfigFetchFails(FakeSnapshotDownloadLocalDir):
 class TestNonHfConversion:
     """以前の非 ``-hf`` 版 (``qwen-asr`` 用) の重みを、再ダウンロードせずに ``-hf`` の正本へ変換する (#471)。
 
-    既知の重みの一覧は fixture の重み (:func:`hf_qwen3asr_weights`) の一覧に差し替える。fake の
-    ``snapshot_download`` が置く ``-hf`` の重み (``REPO_FILES``) は safetensors ではないので、
-    「ファイルは揃っているが、重みを確かめられない正本」になる。"""
+    既知の重みの一覧は fixture の重み (:func:`hf_qwen3asr_weights`) の一覧に差し替える。transformers は
+    差し替えてあり、``managed.from_pretrained`` / ``managed.processor_from_pretrained`` の成否が
+    「disk の正本を実際にロードできたか」になる。"""
 
     @pytest.fixture(autouse=True)
     def _known_weights(self, monkeypatch, tmp_path):
@@ -329,32 +331,85 @@ class TestNonHfConversion:
         assert fake.calls == [call], "重み (-hf 本体) は取得しない"
         assert call["repo_id"] == REPO_ID
         self._assert_converted(managed)
-        assert not previous.exists(), "変換できたら旧正本は消す (二重保持の解消)"
+        assert not previous.exists(), "変換した正本をロードできたら旧正本は消す (二重保持の解消)"
         self._assert_no_config_leftovers(managed)
 
     def test_existing_hf_canonical_only_removes_the_previous_one(self, managed):
-        write_repo_dir(managed.destination, {**MODEL_FILES, "model.safetensors": hf_qwen3asr_weights()}, repo_id=REPO_ID)
+        write_repo_dir(managed.destination, MODEL_FILES, repo_id=REPO_ID)
         previous = write_repo_dir(managed.models_root / NON_HF_DIR, non_hf_qwen3asr_files(), repo_id=NON_HF_REPO)
 
         _load_with(_fake(fail=AssertionError("-hf の正本があるので何も取らない")))
 
         assert _manifest(managed).source == "download", "正本はそのまま"
-        assert not previous.exists()
+        assert not previous.exists(), "-hf の正本をロードできたので消す"
 
-    def test_existing_hf_canonical_with_unverified_weights_keeps_the_previous_one(self, managed):
-        """``-hf`` の正本のファイルが揃っていても、重みの一覧を確かめられなければ元を消さない。"""
-        write_repo_dir(managed.destination, MODEL_FILES, repo_id=REPO_ID)
+    @pytest.mark.parametrize("broken", ["config", "processor", "weights"])
+    def test_existing_hf_canonical_that_fails_to_load_keeps_the_previous_one(self, managed, broken):
+        """レビューの再現: ``-hf`` の正本の manifest と重みの一覧は正しいが、config が読めない (ほかに
+        processor の設定が読めない、重みが model と対応しない)。ロードに失敗するので元を消さない —
+        消すと戻せない。正本は無効化され、次のロードで元から変換し直せる。"""
+        write_repo_dir(managed.destination, {**MODEL_FILES, "model.safetensors": hf_qwen3asr_weights()}, repo_id=REPO_ID)
         previous = write_repo_dir(managed.models_root / NON_HF_DIR, non_hf_qwen3asr_files(), repo_id=NON_HF_REPO)
         snapshot = write_hub_snapshot(managed.hub_root, NON_HF_REPO, non_hf_qwen3asr_files())
+        loaded = managed.from_pretrained.return_value
+        if broken == "config":
+            managed.from_pretrained.side_effect = OSError("config.json is not a valid JSON file")
+        elif broken == "processor":
+            managed.processor_from_pretrained.side_effect = OSError("Can't load feature extractor")
+        else:
+            managed.from_pretrained.return_value = (loaded[0], {**loaded[1], "missing_keys": ["model.language_model.norm.weight"]})
 
-        _load_with(_fake(fail=AssertionError("-hf の正本があるので何も取らない")))
+        with patch("huggingface_hub.snapshot_download", _fake(fail=AssertionError("-hf の正本があるので何も取らない"))):
+            with pytest.raises((OSError, RuntimeError)):
+                _engine().load_model()
 
-        assert _manifest(managed).source == "download", "正本はそのまま使う"
-        assert ms.validate_repo_dir(previous, repo_id=NON_HF_REPO) is not None and snapshot.is_dir()
+        assert ms.validate_repo_dir(previous, repo_id=NON_HF_REPO) is not None and snapshot.is_dir(), "元は無傷"
+        assert ms.read_manifest(managed.destination).source == ms.INVALIDATED_SOURCE
 
-    def test_weights_missing_a_tensor_are_not_published_and_the_previous_one_is_kept(self, managed):
-        """レビューの再現: 埋め込みだけを持つ、形式上は正しい safetensors。``-hf`` の正本にせず、元も消さない
-        (消すと、実ロードで欠損が分かったときに戻せない)。"""
+        managed.from_pretrained.side_effect = managed.processor_from_pretrained.side_effect = None
+        managed.from_pretrained.return_value = loaded
+        fake = _fake()
+
+        _load_with(fake)
+
+        assert len(self._config_calls(fake)) == len(fake.calls) == 1, "重みは取り直さず、残した元から変換する"
+        self._assert_converted(managed)
+        assert not previous.exists() and not snapshot.exists(), "ロードできたので消す"
+
+    def test_converted_canonical_that_fails_to_load_keeps_the_previous_one(self, managed):
+        """変換した直後の正本でも同じ: ロードできるまで元を消さない。"""
+        previous = write_repo_dir(managed.models_root / NON_HF_DIR, non_hf_qwen3asr_files(), repo_id=NON_HF_REPO)
+        managed.from_pretrained.side_effect = OSError("config.json is not a valid JSON file")
+        fake = _fake()
+
+        with patch("huggingface_hub.snapshot_download", fake):
+            with pytest.raises(OSError, match="not a valid JSON"):
+                _engine().load_model()
+
+        assert len(self._config_calls(fake)) == len(fake.calls) == 1, "変換はした"
+        assert ms.read_manifest(managed.destination).source == ms.INVALIDATED_SOURCE
+        assert ms.validate_repo_dir(previous, repo_id=NON_HF_REPO) is not None, "元は無傷"
+        self._assert_no_config_leftovers(managed)
+
+    def test_memory_cache_hit_does_not_remove_the_previous_one(self, managed):
+        """memory cache から返したロードは、disk の正本を読めたことにならない。"""
+        from livecap_cli.engines.qwen3asr_engine import Qwen3ASRBundle
+
+        write_repo_dir(managed.destination, MODEL_FILES, repo_id=REPO_ID)
+        previous = write_repo_dir(managed.models_root / NON_HF_DIR, non_hf_qwen3asr_files(), repo_id=NON_HF_REPO)
+        engine = _engine()
+        cache_key = f"qwen3asr_{engine.model_name.replace('/', '_')}_{engine.torch_device}_{engine.dtype}"
+        ModelMemoryCache.set(cache_key, Qwen3ASRBundle(model=MagicMock(), processor=MagicMock()), strong=True)
+
+        with patch("huggingface_hub.snapshot_download", _fake(fail=AssertionError("hit"))):
+            engine.load_model()
+
+        managed.from_pretrained.assert_not_called()
+        assert ms.validate_repo_dir(previous, repo_id=NON_HF_REPO) is not None
+
+    def test_weights_missing_a_tensor_are_not_published(self, managed):
+        """レビューの再現: 埋め込みだけを持つ、形式上は正しい safetensors。``-hf`` の正本にしない
+        (``-hf`` を download する)。"""
         embed_only = {name: spec for name, spec in non_hf_qwen3asr_weights().items() if name == "thinker.model.embed_tokens.weight"}
         previous = write_repo_dir(managed.models_root / NON_HF_DIR, non_hf_qwen3asr_files(weights=embed_only), repo_id=NON_HF_REPO)
         fake = _fake()
@@ -363,20 +418,39 @@ class TestNonHfConversion:
 
         assert len(self._config_calls(fake)) == 1 and len(fake.calls) == 2, "変換を公開せず、-hf を download する"
         assert _manifest(managed).source == "download"
-        assert ms.validate_repo_dir(previous, repo_id=NON_HF_REPO) is not None, "元は無傷"
+        assert (managed.destination / "model.safetensors").read_bytes() == REPO_FILES["model.safetensors"]
+        assert not previous.exists(), "download した -hf をロードできたので、使えない元は消す"
         self._assert_no_config_leftovers(managed)
 
-    def test_weights_of_another_model_size_are_not_published_and_the_previous_one_is_kept(self, managed):
+    def test_weights_missing_a_tensor_are_kept_when_the_hf_download_fails(self, managed):
+        """変換を公開せず、``-hf`` も取れなかったら、何も消さない。"""
+        embed_only = {name: spec for name, spec in non_hf_qwen3asr_weights().items() if name == "thinker.model.embed_tokens.weight"}
+        previous = write_repo_dir(managed.models_root / NON_HF_DIR, non_hf_qwen3asr_files(weights=embed_only), repo_id=NON_HF_REPO)
+
+        class OnlyConfig(FakeSnapshotDownloadLocalDir):
+            def __call__(self, repo_id, **kwargs):
+                if kwargs.get("allow_patterns") is None:
+                    raise OSError("offline")
+                return super().__call__(repo_id, **kwargs)
+
+        with patch("huggingface_hub.snapshot_download", OnlyConfig(files=REPO_FILES)):
+            with pytest.raises(OSError, match="offline"):
+                _engine().load_model()
+
+        assert not managed.destination.exists(), "欠けた重みを正本にしない"
+        assert ms.validate_repo_dir(previous, repo_id=NON_HF_REPO) is not None, "元は無傷"
+
+    def test_weights_of_another_model_size_are_not_published(self, managed):
         from tests.core.model_root_fixtures import struct_floats
 
         other_size = {**non_hf_qwen3asr_weights(), "thinker.model.norm.weight": ("F32", (2,), struct_floats(9.0, 9.0))}
-        previous = write_repo_dir(managed.models_root / NON_HF_DIR, non_hf_qwen3asr_files(weights=other_size), repo_id=NON_HF_REPO)
+        write_repo_dir(managed.models_root / NON_HF_DIR, non_hf_qwen3asr_files(weights=other_size), repo_id=NON_HF_REPO)
         fake = _fake()
 
         _load_with(fake)
 
         assert len(fake.calls) == 2 and _manifest(managed).source == "download"
-        assert ms.validate_repo_dir(previous, repo_id=NON_HF_REPO) is not None, "元は無傷"
+        assert (managed.destination / "model.safetensors").read_bytes() == REPO_FILES["model.safetensors"]
 
     def test_fixture_weights_are_not_converted_against_the_real_inventory(self, managed, monkeypatch):
         """差し替えない本物の一覧 (0.6B は 611 tensor) では、fixture の小さな重みは変換されない。"""
@@ -384,13 +458,13 @@ class TestNonHfConversion:
 
         monkeypatch.setitem(ck.KNOWN_WEIGHTS, REPO_ID, REAL_KNOWN_WEIGHTS[REPO_ID])
         assert ck.KNOWN_WEIGHTS[REPO_ID].tensors == 611
-        previous = write_repo_dir(managed.models_root / NON_HF_DIR, non_hf_qwen3asr_files(), repo_id=NON_HF_REPO)
+        write_repo_dir(managed.models_root / NON_HF_DIR, non_hf_qwen3asr_files(), repo_id=NON_HF_REPO)
         fake = _fake()
 
         _load_with(fake)
 
         assert len(fake.calls) == 2 and _manifest(managed).source == "download"
-        assert previous.is_dir()
+        assert (managed.destination / "model.safetensors").read_bytes() == REPO_FILES["model.safetensors"]
 
     def test_0_2_0_hub_snapshot_is_converted_and_removed(self, managed):
         snapshot = write_hub_snapshot(managed.hub_root, NON_HF_REPO, non_hf_qwen3asr_files())
@@ -417,35 +491,31 @@ class TestNonHfConversion:
         self._assert_converted(managed)
         assert snapshot.is_dir() and file_fingerprints(managed.external_hub) == before, "root の外は消さない・変えない"
 
-    def test_config_fetch_failure_falls_back_to_download_and_keeps_the_previous_one(self, managed):
+    def test_config_fetch_failure_falls_back_to_download(self, managed):
         previous = write_repo_dir(managed.models_root / NON_HF_DIR, non_hf_qwen3asr_files(), repo_id=NON_HF_REPO)
         snapshot = write_hub_snapshot(managed.hub_root, NON_HF_REPO, non_hf_qwen3asr_files())
-        fake = _ConfigFetchFails(files={**REPO_FILES, "model.safetensors": hf_qwen3asr_weights()})
+        fake = _ConfigFetchFails(files=REPO_FILES)
 
         _load_with(fake)
 
         assert len(self._config_calls(fake)) == 1, "2 つ目の候補で取り直さない"
         assert len(fake.calls) == 2, "変換できないので -hf を download する"
         assert _manifest(managed).source == "download"
-        assert previous.is_dir() and snapshot.is_dir(), "変換していないので消さない"
         assert not (managed.staging_root / "qwen3asr-hf-config").exists()
-
-        _load_with(_fake(fail=AssertionError("hit")))
-
-        assert not previous.exists() and not snapshot.exists(), "次のロードで、確かめた -hf の正本があるので二重保持を消す"
+        assert not previous.exists() and not snapshot.exists(), "download した -hf をロードできたので二重保持を消す"
 
     def test_untied_lm_head_falls_back_to_download(self, managed):
         from tests.core.model_root_fixtures import struct_floats
 
         files = non_hf_qwen3asr_files(lm_head=struct_floats(1.0, 2.0, 3.0, 5.0))
-        previous = write_repo_dir(managed.models_root / NON_HF_DIR, files, repo_id=NON_HF_REPO)
+        write_repo_dir(managed.models_root / NON_HF_DIR, files, repo_id=NON_HF_REPO)
         fake = _fake()
 
         _load_with(fake)
 
         assert len(self._config_calls(fake)) == 1 and len(fake.calls) == 2
         assert _manifest(managed).source == "download"
-        assert previous.is_dir()
+        assert (managed.destination / "model.safetensors").read_bytes() == REPO_FILES["model.safetensors"]
         self._assert_no_config_leftovers(managed)
 
     def test_two_loads_of_the_same_model_do_not_remove_each_others_config_dir(self, managed, monkeypatch):

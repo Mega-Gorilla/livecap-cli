@@ -46,8 +46,10 @@ hardlink / copy だけで、**削除は絶対にしない** (``LegacyCandidate.c
 
 **形式の違う旧版の repo から変換する** (:func:`convert_legacy_dir`、#471): Qwen3-ASR は 0.3.0 までの
 非 ``-hf`` の repo (``Qwen/Qwen3-ASR-*``) から ``-hf`` の repo へ移った。重みは同じなので、上の旧配置と
-同じ探し方・lock・manifest (``source="converted"``)・publish・削除の規則で、旧版の配置を変換して
-正本にする (変換の中身は engine 側、``qwen3asr_checkpoint``)。
+同じ探し方・lock・manifest (``source="converted"``)・publish の規則で、旧版の配置を変換して
+正本にする (変換の中身は engine 側、``qwen3asr_checkpoint``)。**旧版の配置の削除だけは規則が違う**:
+変換では消さず、engine が正本を実際にロードできた後に :func:`remove_converted_sources` で消す
+(形式が違うので、正本が使えないと分かったときに戻せるのは旧版だけ)。
 """
 
 from __future__ import annotations
@@ -92,6 +94,7 @@ __all__ = [
     "find_legacy_dirs",
     "migrate_dir",
     "migrate_nemo_file",
+    "remove_converted_sources",
     "remove_legacy_archives",
     "scan_external_caches",
     "scan_legacy_layouts",
@@ -511,16 +514,17 @@ def convert_legacy_dir(
 
     * 候補は :func:`find_legacy_dirs` (``source_repo_id`` の hub snapshot → ``legacy_names`` の
       flattened dir → engine subdir → root の外の hub snapshot)。``accepts(dir)`` を通るものだけ使う
-    * ``convert(source dir, payload dir)`` が payload に正本の中身を全部作る。manifest
-      (``source="converted"``) → ``publish_dir`` (validate 込み) の**後にだけ**旧側を消す
-    * **旧側を消してよいのは、正本が model として使えると確かめた後だけ。** ``verify(dir)`` は dir が
-      ``repo_id`` の使える正本でなければ例外を出す (重みの過不足など)。manifest と ``required`` が見るのは
-      「ファイルが揃っているか」までで、欠けた重みは実ロードまで分からない — そのとき旧側が消えていると
-      戻せない (PR #527 レビュー)。変換した payload は publish の**前**に、既にある正本は旧側を消す**前**に
-      ``verify`` を通す
-    * 正本が既にあれば変換しない。``verify`` を通れば旧版の配置 (二重保持) を消し、通らなければ残す
-      (正本がロードに失敗して無効化されたら、次のロードで旧版から変換し直せる)
-    * どの候補からも作れなければ何も消さない。root の外の候補は消さない (``cleanup`` が空)
+    * ``convert(source dir, payload dir)`` が payload に正本の中身を全部作る。``verify(payload)`` →
+      manifest (``source="converted"``) → ``publish_dir`` (validate 込み)
+    * ``verify(dir)`` は dir が ``repo_id`` の正本として公開できなければ例外を出す (重みの過不足など)。
+      manifest と ``required`` が見るのは「ファイルが揃っているか」までなので、publish の**前**に通す。
+      通らない payload を正本にすると、ロードに失敗 → 無効化 → 同じ旧版から変換、を繰り返して download に
+      進めない
+    * **旧版の配置はここでは消さない** (変換できたときも、正本が既にあるときも)。「公開できる」ことと
+      「model として使える」ことは別で、config や tokenizer が読めないことは実ロードまで分からない。
+      旧版を先に消すと、そのとき戻せない (PR #527 レビュー)。engine が正本を**disk から実際にロード
+      できた後**に :func:`remove_converted_sources` を呼んで消す
+    * 正本が既にあれば変換しない
     * download / :func:`migrate_dir` と同じ destination 単位の lock を取る。``convert`` / ``verify`` は
       lock の中で呼ぶので、``convert`` が使う一時的な置き場も ``convert`` の中で片付けること
       (lock を放した後に消すと、同じ destination の次の呼び出しが使っている最中に消える)
@@ -539,17 +543,8 @@ def convert_legacy_dir(
             engine_subdirs=engine_subdirs,
             legacy_names=legacy_names,
         )
-        all_cleanup = [path for c in candidates for path in c.cleanup]
-
         manifest = validate_repo_dir(destination, repo_id=repo_id, required=required)
         if manifest is not None:
-            if all_cleanup:
-                try:
-                    verify(destination)
-                except Exception as exc:  # noqa: BLE001 - 確かめられない正本を根拠に旧側を消さない
-                    logger.warning(f"正本を確かめられないので、旧版 ({source_repo_id}) の配置を残す: {destination} ({exc})")
-                else:
-                    _remove_legacy(all_cleanup, roots=(models_root, cache_root))
             return manifest
 
         for candidate in candidates:
@@ -576,9 +571,49 @@ def convert_legacy_dir(
                 f"旧版 ({source_repo_id}) から正本へ変換した: {candidate.source} -> {destination} "
                 f"({candidate.kind}{' / ' + candidate.note if candidate.note else ''})"
             )
-            _remove_legacy(all_cleanup, roots=(models_root, cache_root))
             return validate_repo_dir(destination, repo_id=repo_id, required=required)
     return None
+
+
+def remove_converted_sources(
+    destination: Path,
+    *,
+    repo_id: str,
+    source_repo_id: str,
+    models_root: Path,
+    cache_root: Path,
+    staging_root: Path,
+    required: Sequence[str],
+    engine_subdirs: Sequence[str] = (),
+    legacy_names: Sequence[str] = (),
+) -> None:
+    """形式の違う旧版の repo (``source_repo_id``) の配置のうち、root の中にあるものを消す (#471)。
+
+    **``destination`` (``repo_id`` の正本) を disk から実際にロードできた後にだけ呼ぶこと。** 旧版は
+    形式が違うので、正本が使えないと分かったときに戻せるのは旧版だけ (:func:`convert_legacy_dir`)。
+    memory cache から返したロードは、disk の正本を確かめたことにならない。
+
+    * :func:`convert_legacy_dir` と同じ候補 (:func:`find_legacy_dirs`) を、同じ destination 単位の lock の
+      中で消す。root の外の候補は消さない (``cleanup`` が空)
+    * lock の中で正本の manifest を見直し、正本が無い / 無効化されていれば何も消さない (ロードの後に別の
+      process が無効化した場合)
+    """
+    destination = Path(destination)
+    models_root = Path(models_root)
+    cache_root = Path(cache_root)
+    with model_lock(Path(staging_root), destination):
+        if validate_repo_dir(destination, repo_id=repo_id, required=tuple(required)) is None:
+            logger.info(f"正本が無効なので、旧版 ({source_repo_id}) の配置を残す: {destination}")
+            return
+        candidates = find_legacy_dirs(
+            repo_id=source_repo_id,
+            models_root=models_root,
+            cache_root=cache_root,
+            destination_name=destination.name,
+            engine_subdirs=engine_subdirs,
+            legacy_names=legacy_names,
+        )
+        _remove_legacy([path for c in candidates for path in c.cleanup], roots=(models_root, cache_root))
 
 
 # ---------------------------------------------------------------------------
