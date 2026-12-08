@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 | 利用者から見た変化 | 節 | 詳細 |
 |---|---|---|
+| **CLI の realtime と `transcribe_sync()` が、使わない途中結果の ASR を動かさなくなった** — 途中結果は `on_interim` を登録したときだけ計算する (sync と async で同じ)。英語の決算説明会 5 分 (WhisperS2T base、CPU) で ASR の時間が 89.2 → 67.9 秒 (−24%)、確定結果は同じ。`get_interim()` は外した | Changed | [#360] |
 | **依存の大きな変更: transformers 5 系へ移行し、Qwen3-ASR を transformers 本体の実装 (`-hf` repo) へ移した** — `qwen-asr` package を外した。Qwen3-ASR の精度と confidence は以前と同じで、VRAM の要件 (fp32) は 0.6B 3.6 GB / 1.7B 8.4 GB に下がった。初回ロードで `-hf` 版を取得する (0.6B 1.6 GB / 1.7B 4.1 GB)。以前の版の重みが手元にあれば、再ダウンロードせずに `-hf` の正本へ変換する (取得は config と tokenizer の 11 MB だけ) | Changed | [#471] |
 | **ベンチマークの採点の正規化を広げた** — 字幕の書式 (`[音楽]` `&amp;` `>>` など) を除き、ja は NFKC と句読点・記号の除去、en は Whisper 標準の英語の正規化にした。既存の JSUT / LibriSpeech の CER / WER も 0〜0.65 pt 下がる | Changed | [#488] |
 | **日本語の VAD の区間を最長 15 秒で区切るようにした** — これまで上限が無く、配信のような長い音声では区間が数分に伸びて言葉が落ち、確定した字幕も数分出なかった。調整用の長尺 (5.9 時間) で `parakeet_ja` の CER が 34.8% から約 25% になる。ファイル書き起こしとリアルタイムの両方 | Changed | [#488] |
@@ -131,6 +132,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Migration**: 不要。既存の `calculate_cer()` / `calculate_wer()` とレポートの値は変わらない。新しい値は、YODAS2 の長尺データを採点する script (別の PR) から使う。長尺の字幕では `fillers` を主の値にする
 
 ### Changed
+
+#### 途中結果の ASR を、`on_interim` を登録したときだけ動かすようにした (`get_interim()` を外した) ([#360])
+
+- **Before**: sync の `feed_audio()` と、それを使う `transcribe_sync()` は、途中の区間が来るたびに、受け取る相手がいなくても途中結果の ASR を動かし、結果を確定結果と同じ queue に積んでいた。途中結果は毎回、発話の始めからの音声を書き起こし直す。`transcribe_sync()` (CLI の realtime) は queue の途中結果を読み捨てていたので、この計算は全部むだだった。async の `transcribe_async()` は `on_interim` があるときだけ計算していた。また、queue の先頭が途中結果だと `get_result(timeout=0)` が `None` を返すので、`transcribe_sync()` はその後ろの確定結果を次の chunk まで出さなかった
+- **After**: sync も async も、`set_callbacks(on_interim=...)` を登録したときだけ途中結果の ASR を動かし、途中結果は `on_interim` にだけ渡す。queue には確定結果だけを積む。`get_interim()` は外した (本体・livecap-gui・examples のどこからも呼ばれていなかった)。英語の決算説明会 (Earnings-22 の 1 本の先頭 5 分) を、`transcribe_sync()` と WhisperS2T base (CPU)、既定の VAD で書き起こすと、engine の呼び出しは 197 → 149 回、ASR の時間は 89.2 → 67.9 秒 (−24%) になった。確定結果 (138 件、時刻と文字) は同じ。区間が長いほど途中結果の書き直しが重くなるので、差は大きくなる。`on_interim` は ASR の前と、渡す直前の 2 回見る: 途中結果の ASR の間に別スレッドから `set_callbacks(on_interim=None)` で外されたら、計算した途中結果は捨てる (sync も async も。以前の async は `None` を呼んで `TypeError` で止まり得た)。[#488] の実時間のリプレイ (`benchmarks/longform/replay.py`) も CLI と同じく途中結果の ASR を動かさなくなり、確定の区間の ASR だけを測る (この変更より前のコードで流した記録は途中結果の ASR を含むので、測ったコードの違う記録とは比べない)
+- **Migration**: `get_interim()` で途中結果を取っていたコードは、`set_callbacks(on_interim=...)` で受け取る。`on_interim` を登録している GUI などは変更不要
+- **Details**: [#360] (Phase 1 の C。推論を feed のスレッドから外す A と、増分のデコードの B は残り)
 
 #### CLI の WhisperS2T の既定の大きさを、ハードウェアで決めるようにした ([#488])
 
@@ -3561,6 +3569,7 @@ print(result.to_srt_entry(index=1))
 [#351]: https://github.com/Mega-Gorilla/livecap-cli/issues/351
 [#352]: https://github.com/Mega-Gorilla/livecap-cli/pull/352
 [#357]: https://github.com/Mega-Gorilla/livecap-cli/issues/357
+[#360]: https://github.com/Mega-Gorilla/livecap-cli/issues/360
 [#436]: https://github.com/Mega-Gorilla/livecap-cli/issues/436
 [#438]: https://github.com/Mega-Gorilla/livecap-cli/issues/438
 [#442]: https://github.com/Mega-Gorilla/livecap-cli/issues/442
