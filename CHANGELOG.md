@@ -49,6 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 | 開発: Claude Code のセッションを git worktree で並べて動かす手順を `CLAUDE.md` に書き、`.worktreeinclude` と `.gitignore` を整えた | Documentation | — |
 | 開発: Linux の GPU runner (Ubuntu-Desktop) の手引きを、linger を有効にした運用 (電源投入時に runner と Desktop Commander が起動する) に合わせた | Documentation | — |
 | YODAS2 から作る長尺の評価データについて、元のデータの問題点と、手を加えた内容・残る限界を説明する文書を追加 | Documentation | [#488] |
+| ReazonSpeech の confidence filter の説明にあった数字を訂正 — 既定 `-0.40` で話し声を誤って捨てる率は 3.86% (「42.5% から 5.4% に改善」と書いていた。5.4% は採用しなかった `-0.37` の値) | Documentation | [#334] |
 
 ### Added
 
@@ -376,6 +377,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Details**: [#470]
 
 ### Documentation
+
+#### ReazonSpeech の閾値の説明にあった「FRR 42.5% → 5.4%」を訂正 ([#334])
+
+- **訂正**: 既定の `-0.40` で話し声を誤って捨てる率 (FRR) は、Phase 2 の話し声 699 件で 3.86% (きれいな音声 449 件では 2.90%)。5.4% は、F1 が最大になるが採用しなかった `-0.37` の値だった ([Phase 2 report](docs/research/calibration-japan-engines-phase2-2026-07.md) §2.1)
+- **訂正**: 42.5% は、Phase 1 (きれいな音声 449 件) で以前の既定 `-0.2` を測った値 ([Phase 1 report](docs/research/calibration-japan-engines-2026-07.md) §2.1)。Phase 2 とは corpus が違い、Phase 2 の corpus では `-0.2` を測っていないので、「42.5% から下がった」という同じ条件の改善率としては書かない
+- **対象**: `FilterConfig` の docstring とコメント (`livecap_cli/transcription/confidence_filter.py`)、[`docs/reference/api.md`](docs/reference/api.md)、[`docs/audio-filter-reference.md`](docs/audio-filter-reference.md)、この CHANGELOG の 0.1.0 の節
+- 実行時の動作は変わらない (既定の閾値は `-0.40` のまま)
 
 #### 開発: Claude Code のセッションを git worktree で並べて動かす手順を追加
 
@@ -1476,12 +1484,12 @@ uv run python -m benchmarks.confidence_calibration.parse_observe \
 
 #### Confidence filter 既定閾値を Phase 2 report 反映で更新 (Issue [#334] PR-4)
 
-[Phase 2 report](docs/research/calibration-japan-engines-phase2-2026-07.md) で Layer 2 (ESC-50/MUSAN hard negative) + Layer 3 (SNR-mixed noisy_speech) 込みの augmented corpus 1375 sample を用いて 5 engine を再 calibration した結果、 **Pareto gate 「`clean_frr ≤ 3%` かつ `noisy_frr(SNR≥5) ≤ 5%` かつ known probe reject」適用値** を新 default として採用。 [Issue #334](https://github.com/Mega-Gorilla/livecap-cli/issues/334) audit の **main deliverable**。 主要効果: **ReazonSpeech で現 default `-0.2` の FRR 42.5% 実害を新 default `-0.40` で 5.4% に改善** (Phase 2 report §2.1 実測)。 全 engine で Pareto gate を実測 evidence に基づき採用。
+[Phase 2 report](docs/research/calibration-japan-engines-phase2-2026-07.md) で Layer 2 (ESC-50/MUSAN hard negative) + Layer 3 (SNR-mixed noisy_speech) 込みの augmented corpus 1375 sample を用いて 5 engine を再 calibration した結果、 **Pareto gate 「`clean_frr ≤ 3%` かつ `noisy_frr(SNR≥5) ≤ 5%` かつ known probe reject」適用値** を新 default として採用。 [Issue #334](https://github.com/Mega-Gorilla/livecap-cli/issues/334) audit の **main deliverable**。 主要効果: **ReazonSpeech の新 default `-0.40` は、 Phase 2 の話し声 699 件で FRR 3.86%** (Phase 2 report §2.1 実測)。 旧 default `-0.2` は Phase 1 の clean 449 件で FRR 42.5% (corpus が違うので同じ条件の比較ではない。 2026-12 訂正、 下の行を参照)。 全 engine で Pareto gate を実測 evidence に基づき採用。
 
 - **`livecap_cli/transcription/confidence_filter.py:FilterConfig` の default 4 値を Phase 2 recommended に変更**:
   - `no_speech_threshold`: `0.5 → 0.71` (WhisperS2T、 Pareto relaxed_B、 Whisper 公式 0.6 近傍、 Phase 2 report §2.3)
   - `token_conf_threshold`: `0.005 → 0.001` (Parakeet_ja Pareto strict pass、 F1=0.961、 false reject 39→11 = 72% 削減 with non_speech recall 97.9%→94.1% の trade-off、 Phase 2 report §2.4、 collateral: Parakeet_en / Canary にも適用、 いずれも speech margin 十分)
-  - `avg_logprob_thresholds["reazonspeech"]`: `-0.2 → -0.40` (Pareto relaxed_B、 現 default -0.20 の FRR 42.5% 実害を 5.4% に改善、 Phase 2 report §2.1)
+  - `avg_logprob_thresholds["reazonspeech"]`: `-0.2 → -0.40` (Pareto relaxed_B、 Phase 2 の話し声 699 件で FRR 3.86% / clean 2.90%、 Phase 2 report §2.1。 旧 default -0.20 は Phase 1 の clean 449 件で FRR 42.5% — corpus が違うので同じ条件の比較ではない。 **2026-12 訂正**: 以前はここに「42.5% を 5.4% に改善」と書いていたが、 5.4% は採用しなかった `-0.37` の値)
   - `avg_logprob_thresholds["qwen3-asr"]`: `-0.3 → -0.42` (Pareto relaxed_C、 JA/EN 両方に適用、 EN は Phase 1 probe で safety verify 済、 Phase 2 report §2.2、 SNR 10 borderline は Layer 4 で再確認予定)
   - `avg_logprob_threshold`: **不変** (`-1.0`、 Voxtral 用 global fallback として維持)
 
