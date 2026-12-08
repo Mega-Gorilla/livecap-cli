@@ -10,20 +10,26 @@
 from __future__ import annotations
 
 import importlib
+import re
+from pathlib import Path
 
 import pytest
 
-CLI_MODULES = (
-    "build_corpus",
-    "decoder_ab",
-    "energygate_ablation",
-    "gen_esc50_non_speech",
-    "gen_mixed_noisy_speech",
-    "gen_musan_noise",
-    "parse_observe",
-    "recompute_alignment",
-    "sweep",
+import benchmarks.confidence_calibration as package
+
+#: ``main()`` を持つ module (= ``python -m`` で起動する CLI)。新しい script を足したときに
+#: 一覧の更新を忘れても対象から漏れないよう、手書きせずに source から集める
+CLI_MODULES = tuple(
+    sorted(
+        path.stem
+        for path in Path(package.__file__).parent.glob("*.py")
+        if re.search(r"^def main\(", path.read_text(encoding="utf-8"), re.MULTILINE)
+    )
 )
+
+
+def test_cli_modules_are_discovered():
+    assert {"sweep", "gen_mixed_noisy_speech"} <= set(CLI_MODULES)
 
 
 @pytest.mark.parametrize("name", CLI_MODULES)
