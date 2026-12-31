@@ -21,7 +21,7 @@ import pytest
 
 from .conftest import real_models_enabled
 from .record import Verdict
-from .registry import BOUNDARIES, BoundarySpec
+from .registry import BOUNDARIES, BOUNDARIES_BY_ID, BoundarySpec
 from .runner import run_probe
 
 pytestmark = pytest.mark.nonascii_paths
@@ -39,6 +39,10 @@ _GPU = [b for b in BOUNDARIES if b.tier == "gpu" and b.probe_id]
 #: **すべて models root 直下の flattened dir (manifest 込み)** である (#456)。0.2.0 までの
 #: marker + 管理 HF cache、engine subdir (`reazonspeech/…`) は production の migration が
 #: 取り込んで消すので、source としても見ない。
+_VOXTRAL_CONFIG_SOURCES = (
+    "mistralai--Voxtral-Mini-3B-2507",
+    "mistralai--Voxtral-Mini-3B-2507-processor",
+)
 _REAL_MODEL_SOURCES = {
     # int8 (154 MB encoder) を優先する — float32 は 592 MB あり、測定内容は同じ。
     # 無ければ float32 で成立させる。
@@ -47,8 +51,8 @@ _REAL_MODEL_SOURCES = {
         "reazon-research--reazonspeech-k2-v2",
     ),
     "voxtral.from_pretrained": "mistralai--Voxtral-Mini-3B-2507",
-    "voxtral.autoprocessor": "mistralai--Voxtral-Mini-3B-2507",
-    "transformers.autoconfig.local_dir": "mistralai--Voxtral-Mini-3B-2507",
+    "voxtral.autoprocessor": _VOXTRAL_CONFIG_SOURCES,
+    "transformers.autoconfig.local_dir": _VOXTRAL_CONFIG_SOURCES,
     # #413: utterance_wav の consumer。probe_id 単位で引くので engine ごとに分けた。
     "asr.utterance_wav.voxtral": "mistralai--Voxtral-Mini-3B-2507",
     "asr.utterance_wav.whispers2t": "Systran--faster-whisper-base",
@@ -163,6 +167,22 @@ def _assert_expected_verdict(result, spec: BoundarySpec) -> None:
         # 例: stdout のエンコーディングは Windows (ACP=cp932) では落ちるが
         # Linux CI (stdout=UTF-8) では落ちない — CI runner と開発機で検出できる
         # 失敗の部分集合が異なる、という棚卸し表 §7 の caveat の具体例。
+        return
+    if spec.expected_verdict == "fail_silent" and spec.probe_id in {
+        "nemo.restore_from", "nemo.restore_from.ascii_model_nonascii_temp",
+    }:
+        # Raw NeMo raises the same secondary error, but its logger can print
+        # the tokenizer path to stderr in UTF-8. Preserve the observed verdict.
+        assert (
+            result.control_verdict == "pass"
+            and not result.timed_out
+            and result.exit_code == 1
+            and result.exception_type == "TypeError"
+            and (result.exception_message or "").startswith("Can't instantiate abstract class ASRModel ")
+            and (result.verdict, result.error_mentions_path) in {
+                ("fail_silent", False), ("fail_loud", True),
+            }
+        ), f"{spec.boundary_id}: unexpected raw NeMo result: {result!r}"
         return
     assert result.verdict == spec.expected_verdict, (
         f"{spec.boundary_id} の挙動が変わった: expected={spec.expected_verdict} "
@@ -534,6 +554,49 @@ class TestSlowResultFinalizationOrder:
         assert all(r.verdict == "fail_silent" for r in results if r.variant == "outside_acp"), (
             "error_harness へ書き換えてはならない - これは harness ではなく境界の問題"
         )
+
+    @pytest.mark.parametrize("boundary", [
+        "engine.whispers2t.load_model",
+        "engine.voxtral.autoprocessor",
+        "engine.qwen3asr.from_pretrained",
+    ])
+    @pytest.mark.parametrize("variant", ["cjk_kana", "outside_acp"])
+    @pytest.mark.parametrize("failure", ["fail_loud", "fail_silent"])
+    def test_load_regression_fails_with_stable_control(self, boundary, variant, failure):
+        spec = BOUNDARIES_BY_ID[boundary]
+        obs = {"model_class": "Model"}
+        results = [
+            _synthetic(v, failure if v == variant else "pass", obs)
+            for v in spec.required_variants
+        ]
+        with pytest.raises(AssertionError, match=f"expected=pass actual={failure}"):
+            _finalize_slow_results(results, spec)
+
+    @pytest.mark.parametrize("boundary", [
+        "engine.parakeet.nemo_restore_from",
+        "engine.canary.nemo_restore_from",
+        "engine.nemo.untar_temp",
+    ])
+    def test_raw_nemo_requires_the_known_error_not_just_any_failure(self, boundary):
+        from dataclasses import replace
+
+        spec = BOUNDARIES_BY_ID[boundary]
+        raw = _synthetic(
+            "cjk_kana", "fail_silent", {"has_tokenizer": True},
+            control_verdict="pass", exit_code=1, exception_type="TypeError",
+            exception_message="Can't instantiate abstract class ASRModel with abstract methods ...",
+        )
+        loud = replace(raw, verdict="fail_loud", error_mentions_path=True)
+        _finalize_slow_results([raw], spec)
+        _finalize_slow_results([loud], spec)
+        assert loud.verdict == "fail_loud"
+        for change in (
+            {"timed_out": True}, {"exit_code": 3}, {"control_verdict": "error_harness"},
+            {"exception_type": "OSError"}, {"exception_message": "other"},
+            {"verdict": "pass"}, {"error_mentions_path": False},
+        ):
+            with pytest.raises(AssertionError, match="unexpected raw NeMo"):
+                _finalize_slow_results([replace(loud, **change)], spec)
 
     def test_skip_wins_over_everything(self) -> None:
         """probe が動かなかったなら、**expected verdict を評価してはならない**。"""

@@ -78,8 +78,14 @@ CASES: list[EngineSmokeCase] = [
     # ==========================================================================
     # CPU Tests (GitHub-hosted runners)
     # ==========================================================================
-    # ReazonSpeech on CPU is disabled due to sherpa-onnx/onnxruntime ABI issues on hosted runners.
-    # See PR #34 for details. It is tested on GPU self-hosted runners instead.
+    # Run ReazonSpeech in its own Windows CPU job (Linux ABI issue in PR #34).
+    EngineSmokeCase(
+        id="reazonspeech_cpu_ja",
+        engine="reazonspeech",
+        language="ja",
+        audio_stem="ja/jsut_basic5000_0001",
+        device="cpu",
+    ),
     EngineSmokeCase(
         id="whispers2t_cpu_en",
         engine="whispers2t",
@@ -89,7 +95,7 @@ CASES: list[EngineSmokeCase] = [
         model_size="base",
     ),
     # ==========================================================================
-    # GPU Tests - Japanese Engines (self-hosted runners)
+    # GPU Tests - Japanese Engines
     # ==========================================================================
     EngineSmokeCase(
         id="reazonspeech_gpu_ja",
@@ -110,7 +116,7 @@ CASES: list[EngineSmokeCase] = [
     # Note: whispers2t_base_gpu_ja removed - WhisperS2T Base has low accuracy for Japanese
     # compared to dedicated Japanese engines (ReazonSpeech, Parakeet JA)
     # ==========================================================================
-    # GPU Tests - English Engines (self-hosted runners)
+    # GPU Tests - English Engines
     # ==========================================================================
     EngineSmokeCase(
         id="whispers2t_base_gpu_en",
@@ -160,7 +166,7 @@ CASES: list[EngineSmokeCase] = [
         use_engine_default_language=True,
     ),
     # ==========================================================================
-    # GPU Tests - WhisperS2T Variants (self-hosted runners)
+    # GPU Tests - WhisperS2T Variants
     # ==========================================================================
     EngineSmokeCase(
         id="whispers2t_tiny_gpu_en",
@@ -201,10 +207,16 @@ CASES: list[EngineSmokeCase] = [
     ),
 ]
 
-PARAM_CASES = [
-    pytest.param(case, marks=pytest.mark.gpu) if case.requires_gpu else pytest.param(case)
-    for case in CASES
-]
+def _smoke_param(case: EngineSmokeCase):
+    if case.requires_gpu:
+        return pytest.param(case, marks=pytest.mark.gpu)
+    if case.engine == "reazonspeech":
+        # Keep both the audio and confidence cases out of ordinary Core Tests.
+        return pytest.param(case, marks=pytest.mark.slow)
+    return pytest.param(case)
+
+
+PARAM_CASES = [_smoke_param(case) for case in CASES]
 
 
 def _skip_or_fail(reason: str) -> None:
@@ -264,7 +276,20 @@ def _build_engine_options(case: EngineSmokeCase) -> dict:
     # WhisperS2T model_size parameter
     if case.model_size is not None:
         options["model_size"] = case.model_size
+    if case.engine == "whispers2t" and case.requires_gpu:
+        # A cuDNN error can otherwise retry on CPU and even restore the original device.
+        options["allow_cpu_fallback"] = False
     return options
+
+
+def test_whispers2t_gpu_cases_require_gpu_inference() -> None:
+    for case in CASES:
+        options = _build_engine_options(case)
+        if case.engine == "whispers2t" and case.device == "cuda":
+            assert case.requires_gpu
+            assert options["allow_cpu_fallback"] is False
+        else:
+            assert "allow_cpu_fallback" not in options
 
 
 def _model_cache_status(engine) -> ModelCacheStatus | None:
@@ -335,6 +360,9 @@ def test_engine_smoke_with_real_audio(case: EngineSmokeCase, tmp_path: Path, cap
     except Exception as exc:
         _skip_or_fail(f"Failed to initialise engine {case.engine}: {exc}")
 
+    if case.engine == "whispers2t" and case.requires_gpu:
+        assert engine.device == "cuda", f"GPU smoke selected {engine.device}"
+
     # Note: Cache check removed - some engines (canary, voxtral) use HuggingFace cache
     # instead of models_dir, so _model_cache_status returns false negatives.
     # Let load_model() fail naturally if the model is truly unavailable.
@@ -376,7 +404,7 @@ def test_engine_smoke_with_real_audio(case: EngineSmokeCase, tmp_path: Path, cap
 # `pytest.mark.gpu` を付与、GPU job (`-m "engine_smoke and gpu"`) で確実に
 # 収集されるようにする (codex-review PR #323 HIGH-1 fix)。
 _CONFIDENCE_POPULATE_CASES = [
-    pytest.param(case, marks=pytest.mark.gpu) if case.requires_gpu else pytest.param(case)
+    _smoke_param(case)
     for case in CASES
     if case.engine in ("canary", "parakeet", "parakeet_ja")
 ]

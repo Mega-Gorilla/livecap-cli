@@ -27,7 +27,10 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = [pytest.mark.slow, pytest.mark.gpu]
+pytestmark = [
+    pytest.mark.slow,
+    pytest.mark.skipif(sys.platform != "win32", reason="Windows ACP only"),
+]
 
 #: ACP (cp932 / cp1252) の外側。
 OUTSIDE_ACP = "한국어Ω"
@@ -81,16 +84,15 @@ def _run(cache_dir: Path, device: str = "cuda") -> str:
     return proc.stdout.strip().splitlines()[-1]
 
 
-@pytest.fixture(scope="module", autouse=True)
-def _requires_cuda_on_windows():
-    if sys.platform != "win32":
-        pytest.skip("narrow path 変換は Windows 固有 (ACP が無い環境では起きない)")
+@pytest.fixture(scope="module")
+def _requires_cuda():
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
         pytest.skip("CUDA が使えない (Jiterator 経路に入らない)")
 
 
-def test_outside_acp_cache_path_breaks_cuda(tmp_path: Path) -> None:
+@pytest.mark.gpu
+def test_outside_acp_cache_path_breaks_cuda(tmp_path: Path, _requires_cuda) -> None:
     """**上流の欠陥そのもの。** ACP の外側の cache 先で CUDA 演算が落ちる。
 
     これが落ちるようになったら、PyTorch 側で narrow path 変換が直った可能性がある。
@@ -103,7 +105,8 @@ def test_outside_acp_cache_path_breaks_cuda(tmp_path: Path) -> None:
     )
 
 
-def test_cjk_kana_cache_path_does_not_reproduce(tmp_path: Path) -> None:
+@pytest.mark.gpu
+def test_cjk_kana_cache_path_does_not_reproduce(tmp_path: Path, _requires_cuda) -> None:
     """**`cjk_kana` だけでは再現しない** — 両 variant を要求する根拠。
 
     ``ユーザー`` は cp932 の内側なので、日本語 Windows では narrow path 変換が
@@ -121,7 +124,8 @@ def test_cpu_path_is_unaffected(tmp_path: Path) -> None:
     assert _run(tmp_path / OUTSIDE_ACP, device="cpu") == "OK"
 
 
-def test_cache_is_not_populated_on_windows(tmp_path: Path) -> None:
+@pytest.mark.gpu
+def test_cache_is_not_populated_on_windows(tmp_path: Path, _requires_cuda) -> None:
     """**2 プロセス判定** — 既定で無効化する判断の根拠 (#422 §3.3 / §3.4)。
 
     ``final-named > 0`` を条件にしてはならない。手動配置・古い PyTorch・別プロセスの

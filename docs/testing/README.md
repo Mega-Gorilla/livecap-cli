@@ -53,12 +53,15 @@ uv run python -m pytest tests
 | 変更内容 | 手元での推奨コマンド | 推奨 CI ワークフロー / ジョブ | 備考 |
 | --- | --- | --- | --- |
 | CLI / 設定のみ | `uv run python -m pytest tests/core/cli tests/core/config` | `Core Tests`（Linux） / `Windows Core Tests` | FFmpeg 依存なし |
-| パイプライン・リソース（FFmpeg 等） | `uv run python -m pytest tests/integration -m "not engine_smoke"` | `Integration Tests` の `transcription-pipeline` ジョブ | 実 FFmpeg が必要（下記参照） |
-| エンジン（CPU） | `uv sync --extra translation --extra dev --extra engines-torch`<br>`uv run python -m pytest tests/integration/engines -m "engine_smoke and not gpu"` | `Integration Tests` の `engine-smoke-cpu` ジョブ | Whisper base の実音源スモーク |
-| エンジン（GPU） | `LIVECAP_ENABLE_GPU_SMOKE=1 uv sync --extra translation --extra dev --extra engines-torch --extra engines-nemo`<br>`uv run python -m pytest tests/integration/engines -m "engine_smoke and gpu"` | `Integration Tests` の `engine-smoke-gpu` ジョブ（self-hosted Linux/Windows） | Whisper / Parakeet / ReazonSpeech の実音源スモーク |
-| 自社ランナーの環境確認 | ― | `Verify Self-Hosted Windows Runner` | FFmpeg / Python / uv の前提チェック（Linux の GPU runner は `engine-smoke-gpu-linux` 自体が前提を確かめる） |
+| パイプライン・リソース（FFmpeg 等） | `uv run --no-sync python -m pytest tests/integration -m "not engine_smoke and not realtime_e2e and not gpu and not slow and not network"` | `transcription-pipeline`（Linux / Windows） | 実 FFmpeg が必要 |
+| エンジン（CPU） | `uv run --no-sync python .github/scripts/run_required_tests.py smoke-cpu` | `engine-smoke-cpu`（Linux） | WhisperS2T base の実音源スモーク |
+| リアルタイム（CPU） | `uv run --no-sync python .github/scripts/run_required_tests.py realtime-cpu` | `transcription-pipeline`（Windows） | 下記の E2E 環境変数を両方 `1` にする |
+| WhisperS2T の非 ASCII パス（CPU） | `uv run --no-sync python .github/scripts/run_required_tests.py nonascii-cpu` | `transcription-pipeline`（Windows・対象変更時） | E2E 後に `LIVECAP_NONASCII_REAL_MODELS=1` と `CUDA_VISIBLE_DEVICES=-1` を設定 |
+| 実モデルの CPU 検証 | [下記の検証スイート](#実モデルの-cpu-検証) | `model-contracts-cpu`、`voxtral-load-cpu`（Windows） | 毎回 4 ジョブ、非 ASCII 検証時は重みロードを別ジョブで実行 |
+| GPU / 非 ASCII 実モデル全体 | [別環境での検証手順](../development/self-hosted-runners.md) | 公開 CI では実行しない | 検証した SHA と結果を別に記録する |
 
-`Integration Tests` は `workflow_dispatch` で手動起動できます。GPU スモークを含める場合は、事前にレポジトリ変数で `LIVECAP_ENABLE_GPU_SMOKE=1` を設定してください。フェイルファストしたい場合は `LIVECAP_REQUIRE_ENGINE_SMOKE=1` も併用します。
+統合テスト用の環境は `uv sync --locked --python 3.11 --extra translation --extra dev --extra engines-torch` で用意します。
+`run_required_tests.py` は指定したケースの `PASSED` を要求します。通常の pytest が成功終了しても、必須ケースが skip・未収集なら失敗します。Step Summary にはこの判定後に最終結果と不足ケースを表示します。
 
 ## ターゲット別実行例
 
@@ -87,9 +90,9 @@ uv run python -m pytest tests/core/engines
 
 - すべての実音源スモークには `engine_smoke` マークが付き、GPU 必須ケースには追加で `gpu` マークが付きます。
 - GPU ケースは `LIVECAP_ENABLE_GPU_SMOKE=1` かつ CUDA 利用可のときのみ実行し、それ以外は skip。
-  - **例外**: ReazonSpeech (Windows) は CUDA が利用不可でも CPU フォールバックで実行されます。
+  - **例外**: ReazonSpeech は CPU 専用です。従来の GPU 環境用ケースとは別に、Windows の公開 CI で CPU ケースを実行します。
 - 依存不足・モデル未キャッシュ・CUDA なしでも失敗扱いにしたい場合は `LIVECAP_REQUIRE_ENGINE_SMOKE=1` を指定します。
-- CI では `Integration Tests` ワークフロー内で CPU/GPU スモークを分割実行します（GPU ジョブは self-hosted かつ環境変数が有効なときのみ起動）。
+- GPU 用の変数は別環境でのテスト用です。公開 CI のリポジトリ変数を変更しても GPU ジョブは作られません。
 
 ## 環境変数
 
@@ -104,111 +107,42 @@ uv run python -m pytest tests/core/engines
 | `LIVECAP_CORE_CACHE_DIR` | 一時キャッシュの保存先 | `appdirs.user_cache_dir("LiveCap", "PineLab")/cache`（Linux: `~/.cache/LiveCap/cache`、Windows: `%LOCALAPPDATA%\PineLab\LiveCap\Cache\cache`。 appauthor は `appdirs` 仕様上 Windows 専用） |
 | `LIVECAP_CALIBRATION_CORPUS_DIR` | Confidence filter calibration corpus dir (dev-only、 `benchmarks/confidence_calibration/`) | `appdirs.user_data_dir("LiveCap", "PineLab")/calibration_corpus`（Linux: `~/.local/share/LiveCap/calibration_corpus`、Windows: `%LOCALAPPDATA%\PineLab\LiveCap\calibration_corpus`、macOS: `~/Library/Application Support/LiveCap/calibration_corpus`。 appauthor は `appdirs` 仕様上 Windows 専用） |
 
-### Self-hosted ランナーの永続キャッシュパス
+## 公開 CI の構成
 
-Self-hosted GPU ランナーでは、モデルや依存パッケージの再ダウンロードを避けるため、以下のパスに永続キャッシュを配置しています：
+すべて GitHub ホストの CPU ランナーで実行します。統合テストと Windows Core Tests は `setup-livecap-ffmpeg` でピン留めしたバイナリを検証します。Ubuntu の Core Tests は apt で FFmpeg を用意します。
 
-**Linux:**
-```
-$HOME/LiveCap/Cache/
-├── uv/          # uv パッケージキャッシュ
-├── models/      # ASR モデルキャッシュ
-├── cache/       # 一時キャッシュ
-└── ffmpeg-bin/  # FFmpeg バイナリ
-```
-
-**Windows:**
-```
-C:\LiveCap\Cache\
-├── uv\          # uv パッケージキャッシュ
-├── models\      # ASR モデルキャッシュ
-├── cache\       # 一時キャッシュ
-└── ffmpeg-bin\  # FFmpeg バイナリ
-```
-
-CI ワークフローはこれらのパスを環境変数（`UV_CACHE_DIR`, `LIVECAP_CORE_MODELS_DIR`, `LIVECAP_CORE_CACHE_DIR`, `LIVECAP_FFMPEG_BIN`）で参照します。
-
-## CI Workflows
-
-### 1. `transcription-pipeline`
-*   **目的**: ファイル書き起こしパイプライン全体の結合テスト。
-*   **対象**: `tests/integration/` (ただし `engines/` 配下のスモークテストは除く)。
-*   **環境**: GitHub-hosted (Ubuntu) および Self-hosted (Linux/Windows)。基本は CPU 実行。
-*   **主な検証**: FFmpeg 連携、字幕フォーマット生成、パイプライン制御ロジック。
-
-### 2. `engine-smoke-cpu`
-*   **目的**: ASR エンジンの基本的な起動と動作確認（CPU）。
-*   **対象**: `tests/integration/engines/` (`-m "engine_smoke and not gpu"`).
-*   **環境**: GitHub-hosted (Ubuntu)。
-*   **検証エンジン**: Whisper base。※ReazonSpeech は ABI 問題のため除外。
-
-### 3. `engine-smoke-gpu`
-*   **目的**: ASR エンジンの GPU 環境での動作確認。
-*   **対象**: `tests/integration/engines/` (`-m "engine_smoke and gpu"`).
-*   **環境**: Self-hosted GPU Runners (Linux/Windows)。
-*   **検証エンジン**:
-    *   Linux: Whisper, Parakeet。※ReazonSpeech は ABI 問題のため除外。
-    *   Windows: Whisper, Parakeet, ReazonSpeech。
-*   **条件**: レポジトリ変数 `LIVECAP_ENABLE_GPU_SMOKE=1` が必要。
-
-### 4. `realtime-e2e`
-*   **目的**: SileroVAD + 実 ASR エンジンを使用したリアルタイム文字起こしの E2E テスト。
-*   **対象**: `tests/integration/realtime/test_e2e_realtime_flow.py` (`-m "realtime_e2e"`).
-*   **環境**: Self-hosted Runners (Linux/Windows)。
-*   **検証内容**:
-    *   SileroVAD バックエンド（ONNX）の動作確認
-    *   VADProcessor + FileSource の統合テスト
-    *   StreamTranscriber + WhisperS2T の E2E フロー（日本語/英語）
-    *   同期/非同期/コールバック API の動作確認
-*   **条件**: `LIVECAP_ENABLE_REALTIME_E2E=1` が必要。
-*   **pytest マーカー**: `realtime_e2e`
-
-**ローカル実行例:**
-```bash
-LIVECAP_ENABLE_REALTIME_E2E=1 uv run python -m pytest tests/integration/realtime/test_e2e_realtime_flow.py -v
-```
-
-## ワークフロートリガー
-
-各ワークフローの実行条件は以下の通りです。
-
-| ワークフロー | push (main) | PR | スケジュール | 手動 | paths-ignore |
-| --- | :---: | :---: | :---: | :---: | --- |
-| `core-tests.yml` | ✅ | ✅ | - | ✅ | `docs/**`, `*.md`, `.gitignore` |
-| `core-tests-windows.yml` | ✅ | ✅ | - | ✅ | `docs/**`, `*.md`, `.gitignore` |
-| `integration-tests.yml` | - | ✅ | 週次（月曜 03:00 UTC） | ✅ | `engines/**`, `livecap_cli/**`, `tests/integration/**`, `pyproject.toml`, `uv.lock` |
-| `benchmark-asr.yml` | - | - | - | ✅ | - |
-| `benchmark-vad.yml` | - | - | - | ✅ | - |
-| `optimize-vad.yml` | - | - | - | ✅ | - |
-| `verify-self-hosted-*.yml` | - | - | - | ✅ | - |
-
-## CI 対応表
-
-- `Core Tests`: Python 3.11/3.12 で `pytest tests`（integration 含む）。`LIVECAP_FFMPEG_BIN` を用意して MKV 回りもオフライン解決。
-- `Optional Extras` ジョブ: `engines-torch` / `engines-nemo` のインストール検証（存在する場合）。
-- `Integration Tests`: 手動/週次で実行。`ffmpeg-bin` を用意し、パイプライン統合テストとエンジンスモークを CPU/GPU に分離。GPU ジョブはレポジトリ変数 `LIVECAP_ENABLE_GPU_SMOKE=1` かつ self-hosted GPU ランナーがあるときのみ起動。
-- `Windows Core Tests`: `windows-latest` で `pytest tests`。`translation`+`dev` 依存を使用。
-- `Verify Self-Hosted Windows Runner`: self-hosted Windows ランナーの Python/uv/FFmpeg 前提を確認する手動ワークフロー。
-
-### ランナー在庫（現状）
-
-| Workflow | Runner | FFmpeg 準備 |
+| ワークフロー | 実行環境 | 起動条件 |
 | --- | --- | --- |
-| `Core Tests` / `Integration Tests`（transcription-pipeline, engine-smoke-cpu） | GitHub-hosted `ubuntu-latest` | `apt-get install ffmpeg` 後に `./ffmpeg-bin/` へ配置（Integration Tests では OS ごとにキャッシュ） |
-| `Windows Core Tests` | GitHub-hosted `windows-latest` | gyan.dev のポータブル版を composite action で `.\ffmpeg-bin\` へ展開 |
-| `Integration Tests` engine-smoke-gpu / engine-smoke-gpu-linux | Self-hosted Windows / Linux (GPU) | `setup-livecap-ffmpeg` で永続 dir に展開・検証。Python/ドライバはランナー側で事前用意（Linux は uv 管理の 3.12）。venv は `setup-livecap-cuda-venv`（Windows / Linux 共通） |
-| `Benchmark ASR` / `VAD Benchmark` / `Optimize VAD` | self-hosted Windows (GPU) | 永続ディレクトリの FFmpeg を `setup-livecap-ffmpeg` で検証。venv は `setup-livecap-cuda-venv` |
-| `Verify Self-Hosted Windows Runner` | self-hosted Windows | gyan.dev 由来のポータブル FFmpeg を配置 |
+| `core-tests.yml` | Ubuntu | main への push、PR、手動。ドキュメントのみの変更などは除外 |
+| `core-tests-windows.yml` | Windows | main への push、main 向け PR、手動。同上 |
+| `integration-tests.yml` | Ubuntu / Windows | 対象パスの PR、毎週月曜 03:00 UTC、手動 |
 
-ローカル Windows デバッグ時は、同様に [ffbinaries-prebuilt](https://github.com/ffbinaries/ffbinaries-prebuilt/releases) の 6.1 ビルドを `ffmpeg-bin/` に展開し、`LIVECAP_FFMPEG_BIN` をそのパスに向けてください。self-hosted GPU ランナー（Linux/Windows）を使う場合は、CUDA 対応ハードウェア、事前インストール済み Python（Windows は `python3.12` をピン）、torch・NVIDIA ドライバ、そして `LIVECAP_ENABLE_GPU_SMOKE=1`（必要に応じて `LIVECAP_REQUIRE_ENGINE_SMOKE=1`）が必要です。
+同じ PR への新しい push は古い run を取り消します。main への push・週次・手動実行は互いに取り消しません。ランナーの許可リストと同時実行の方針は `tests/ci/test_workflow_concurrency.py` が検査します。
 
-**PR の run は、同じ PR に新しい push があると取り消される**（`core-tests.yml` / `core-tests-windows.yml` / `integration-tests.yml` の `concurrency`）。group は PR 番号ごとで、main への push・週次 schedule・手動実行は取り消さない。手動専用の GPU workflow（`optimize-vad.yml` / `benchmark-*.yml`）は夜間に複数投入して順に流すので、取り消しを付けない。方針は `tests/ci/test_workflow_concurrency.py` が固定する。
+`Integration Tests` では両 OS で CPU の統合テストを実行します。Windows ではさらに SileroVAD と WhisperS2T を使った日本語・英語のリアルタイム処理、コールバック、非同期 API を検証します。Ubuntu では別ジョブで WhisperS2T のファイル文字起こしを検証します。
 
-**PR の GPU job は Windows と Linux の self-hosted runner で分けて並べて流す**。Linux（Ubuntu-Desktop、12 GB）が Voxtral 以外の engine smoke と ReazonSpeech cache identity（#409）を、Windows が Voxtral（16 GB 要）と Windows 固有の確認を受け持つ。schedule / 手動実行と、Linux を止めている間（repo 変数 `LIVECAP_ENABLE_LINUX_GPU_SMOKE` が `1` 以外）は Windows が全部を流す。warm と「PASSED の要求」は `.github/scripts/` の script を両方の job で共有する。運用手順は `docs/development/self-hosted-runners.md`、配線は `tests/ci/test_gpu_jobs.py` が固定する。
+### 実モデルの CPU 検証
 
-**非 ASCII の実モデル回帰（#377、engine-smoke-gpu の約半分の 13 分）は、PR では関係する変更のときだけ回す**。対象は依存（`pyproject.toml` / `uv.lock`）・`tests/nonascii/**`・`livecap_cli/paths/**`・`.github/actions/**`・`integration-tests.yml`・判定 script 自身。週次 schedule と手動実行（workflow_dispatch）では必ず回す。実モデル tier が見るのはネイティブライブラリの非 ASCII path の扱いで、変えるのは依存と境界の helper である。呼び出し側の配線は cheap tier（`tests/nonascii` の registry / AST、Core Tests で毎 PR）が固定する。判定は `.github/scripts/nonascii_regression_scope.py`（PR の merge commit と第 1 親の差分を見るので、GPU job の checkout は `fetch-depth: 2`）、結果は job の Step Summary に出る。方針は `tests/ci/test_nonascii_regression_scope.py` が固定する。PR で engine の非 ASCII 経路を変えて実モデルでも確かめたいときは、その branch で Integration Tests を手動実行する。
+`model-contracts-cpu` と `voxtral-load-cpu` は Windows / Python 3.12、`uv.lock` の CPU 版 PyTorch を使用します。
+`.github/scripts/warm_engine_caches.py --prepare-cpu <対象>` でモデルを用意し、取得失敗時は中断します。
+検証時は `HF_HUB_OFFLINE=1`、`CUDA_VISIBLE_DEVICES=-1`、非 ASCII 検証はさらに `LIVECAP_NONASCII_REAL_MODELS=1` を設定します。CI は `LIVECAP_CORE_ASCII_STAGING_DIR` にジョブ専用の書き込み可能な ASCII パスを指定します。NeMo の上流側の直接呼び出しにはこの対策を適用しません。
+以下は `.github/scripts/run_required_tests.py <スイート>` に渡す名前です。
 
-**self-hosted Windows の GPU job は venv を `.github/actions/setup-livecap-cuda-venv` で作る**（Integration Tests / Benchmark ASR / VAD Benchmark / Optimize VAD）。`uv.lock` から `uv sync --locked` し、lock の CPU 版 torch を同じ版の CUDA build（cu128）へ差し替え、CUDA が使えなければ失敗させる。`uv pip install -e .[...]` で解決し直すと lock と別のスタックが入る（#379 では NeMo smoke が全 skip、#470 では optuna が入らず VAD 最適化が開始できなかった）。差し替え後の step で `uv run` を使わないこと（lock へ同期し直して CPU 版へ戻る）。
+| 準備対象 | 毎回必須 | 非 ASCII 検証を選択したときに追加 |
+| --- | --- | --- |
+| `reazonspeech reazonspeech-int8` | `reazonspeech-cache-identity`、`reazonspeech-cpu`（日本語の実音声と信頼度） | `nonascii-reazonspeech` |
+| `voxtral-processor`（重みを含まない processor 専用ディレクトリ） | `voxtral-language` | `nonascii-voxtral`（AutoConfig・AutoProcessor）と、`qwen3asr` 取得後の `nonascii-qwen3asr` |
+| `voxtral`（重みあり。専用ジョブ `voxtral-load-cpu`） | — | `nonascii-voxtral-load`（BF16 の重みを CPU に読み込み。転写なし） |
+| `parakeet` | `nemo-temp-parakeet` | `nonascii-parakeet`（上流の展開先・モデルパスを同時または個別に変更、発話 WAV） |
+| `canary` | `nemo-temp-canary` | `nonascii-canary`（上流の展開先・モデルパスを同時に変更、発話 WAV） |
+
+`nonascii-scope` は PR のマージコミットと第 1 親の差分を判定します。対象変更時と週次・手動実行時には、上表の 11 件、Windows E2E の Whisper base を再利用する `nonascii-cpu` の 2 件（モデルパスと発話 WAV）、ハーネスのタイムアウト試験 `nonascii-timeout` の計 14 件が必須です。NeMo 上流の未対策経路では既知の失敗を再現し、本番経路は成功することを確認します。
+
+NeMo の未対策経路 3 件は、ASCII 側の成功と、非 ASCII 側の既知の `ASRModel` の `TypeError` を要求します。過去の記録は `fail_silent` ですが、UTF-8 で標準エラーにパスが残る場合は同じ例外でも `fail_loud` と記録されます。記録は書き換えず、タイムアウトや別の例外は失敗とします。
+
+Windows の `transcription-pipeline` では、上記の差分判定にかかわらず、非 ASCII のカーネルキャッシュ設定が CPU の FFT に影響しないことも毎回確認します（`windows-runtime-cpu`）。
+
+**緑のチェックは GPU の合格を意味しません。** `nonascii-scope` の Step Summary には、CPU 検証の選択とは別に、GPU 未実施と非 ASCII 実モデル回帰全体（#377）の手動確認要否を表示します。
 
 ワークフローや依存プロファイルを変更した場合は、本ドキュメントも併せて更新してください。
 
