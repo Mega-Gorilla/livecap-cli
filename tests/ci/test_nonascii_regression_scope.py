@@ -1,11 +1,4 @@
-"""Integration Tests の非 ASCII 実モデル回帰 (#377) を、PR では関係する変更のときだけ回す。
-
-GPU job (約 28 分) の約半分 (13 分) がこの回帰だった。self-hosted の GPU runner は 1 台で、
-PR が続くと待ち行列になる。実モデル tier が見るのはネイティブライブラリの非 ASCII path の
-扱いで、変えるのは依存と境界の helper — 呼び出し側の配線は cheap tier (Core Tests) が毎 PR
-固定する。PR では script の ``TRIGGER_FILES`` / ``TRIGGER_DIRS`` に当たる変更のときだけ回し、
-週次の schedule と手動実行では必ず回す。
-"""
+"""Public CI reports when separate non-ASCII real-model verification is required."""
 
 from __future__ import annotations
 
@@ -47,6 +40,8 @@ class TestDecide:
             ["uv.lock"],
             [".github/workflows/integration-tests.yml"],
             [".github/scripts/nonascii_regression_scope.py"],
+            [".github/scripts/run_required_tests.py"],
+            [".github/scripts/warm_engine_caches.py"],
             ["tests/nonascii/registry.py"],
             ["tests/nonascii/probes/native_models.py"],
             ["livecap_cli/paths/staging.py"],
@@ -98,8 +93,10 @@ class TestMain:
         assert scope.main(["scope", "schedule"]) == 0
 
         assert output.read_text(encoding="utf-8") == "run=true\n"
-        assert "Non-ASCII real-model regression (#377)" in summary.read_text(encoding="utf-8")
-        assert "runs" in capsys.readouterr().out
+        report = summary.read_text(encoding="utf-8")
+        assert "GPU checks: NOT RUN" in report
+        assert "Non-ASCII real-model regression (#377)**: manual check required" in report
+        assert "manual check required" in capsys.readouterr().out
 
     @staticmethod
     def _merge_commit_repo(
@@ -216,7 +213,7 @@ class TestMain:
         assert output.read_text(encoding="utf-8") == "run=true\n"
         assert "`tests/nonascii/probes/追加.py`" in summary.read_text(encoding="utf-8")
         log = result.stdout.decode("ascii")  # ログは ASCII だけ
-        assert "runs" in log and "\\u8ffd\\u52a0" in log
+        assert "manual check required" in log and "\\u8ffd\\u52a0" in log
 
     def test_decision_is_written_before_the_log(self, tmp_path, monkeypatch):
         """表示のログが何で落ちても、後続 step が読む ``run=`` は先に書いてある。"""
@@ -259,26 +256,20 @@ class TestWorkflowWiring:
         return yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
 
     def _steps(self, workflow):
-        return workflow["jobs"]["engine-smoke-gpu"]["steps"]
+        return workflow["jobs"]["engine-smoke-cpu"]["steps"]
 
     def test_checkout_fetches_the_merge_parent(self, workflow):
         checkout = self._steps(workflow)[0]
         assert checkout["uses"].startswith("actions/checkout@")
         assert checkout["with"]["fetch-depth"] == 2
 
-    def test_regression_step_is_gated_by_the_scope_step(self, workflow):
+    def test_job_reports_the_manual_scope(self, workflow):
         steps = self._steps(workflow)
-        names = [step.get("name", "") for step in steps]
-        scope_index = next(i for i, step in enumerate(steps) if step.get("id") == "nonascii-scope")
-        regression_index = names.index("Run non-ASCII real-model regression (#377)")
+        (scope_step,) = [step for step in steps if "nonascii_regression_scope.py" in step.get("run", "")]
+        assert "github.event_name" in scope_step["run"]
+        assert "if" not in scope_step
 
-        assert scope_index < regression_index
-        assert "nonascii_regression_scope.py" in steps[scope_index]["run"]
-        assert "github.event_name" in steps[scope_index]["run"]
-        assert "steps.nonascii-scope.outputs.run == 'true'" in steps[regression_index]["if"]
-
-    def test_weekly_schedule_still_runs_the_regression(self, workflow):
-        """PR で回さない分を schedule が拾う。schedule を消すと回帰が週次でも走らなくなる。"""
+    def test_weekly_and_manual_scope_reports_remain_available(self, workflow):
         triggers = workflow.get("on", workflow.get(True))
         assert triggers["schedule"], "週次の schedule が要る"
         assert "workflow_dispatch" in triggers
@@ -297,4 +288,4 @@ def test_script_runs_standalone(tmp_path):
         [sys.executable, str(SCRIPT), "workflow_dispatch"], capture_output=True, text=True, check=False, cwd=tmp_path
     )
     assert result.returncode == 0, result.stderr
-    assert "runs" in result.stdout
+    assert "manual check required" in result.stdout

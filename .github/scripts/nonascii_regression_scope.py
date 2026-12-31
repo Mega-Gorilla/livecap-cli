@@ -1,4 +1,4 @@
-"""Decide whether Integration Tests runs the non-ASCII real-model regression (#377).
+"""Report when maintainers should run the non-ASCII real-model regression (#377).
 
 The real-model tier checks how the native libraries behave with non-ASCII paths
 and real models (sentencepiece in NeMo's untar directory, sherpa-onnx, tokenizers,
@@ -7,9 +7,8 @@ dependency stack and the boundary helpers, not ordinary engine code: whether eac
 call site goes through the helpers is pinned by the cheap tier of
 ``tests/nonascii`` (the registry / AST checks), which Core Tests runs on every PR.
 
-So a pull request runs the regression only when it touches one of the triggers
-below. ``schedule`` (weekly) and ``workflow_dispatch`` always run it, so a
-regression that slips past a PR is caught within a week.
+Public CI does not run GPU checks. A pull request matching a trigger below
+needs separate verification. The weekly and manual runs always request it.
 
 Usage (GitHub Actions)::
 
@@ -29,15 +28,17 @@ import subprocess
 import sys
 from typing import Iterable, Sequence
 
-#: Files whose change re-runs the regression on a PR.
+#: Files whose change requires manual verification on a PR.
 TRIGGER_FILES = (
     "pyproject.toml",
     "uv.lock",
     ".github/workflows/integration-tests.yml",
     ".github/scripts/nonascii_regression_scope.py",
+    ".github/scripts/run_required_tests.py",
+    ".github/scripts/warm_engine_caches.py",
 )
 
-#: Directories (prefixes) whose change re-runs the regression on a PR.
+#: Directories (prefixes) whose change requires manual verification on a PR.
 #: ``livecap_cli/paths/`` holds the ASCII-safe staging / temp helpers, and
 #: ``.github/actions/`` builds the GPU venv (the native stack under test).
 TRIGGER_DIRS = (
@@ -55,14 +56,14 @@ def triggering_files(changed: Iterable[str]) -> list[str]:
 def decide(event_name: str, changed: Sequence[str]) -> tuple[bool, str]:
     """``(run, reason)`` for this event."""
     if event_name != "pull_request":
-        return True, f"`{event_name}` always runs it"
+        return True, f"`{event_name}` always requests it"
     hits = triggering_files(changed)
     if hits:
         shown = ", ".join(f"`{path}`" for path in hits[:5])
         more = f" (+{len(hits) - 5})" if len(hits) > 5 else ""
         return True, f"the PR changes {shown}{more}"
     triggers = ", ".join(f"`{path}`" for path in (*TRIGGER_FILES, *TRIGGER_DIRS))
-    return False, f"the PR changes none of {triggers}; the weekly schedule and workflow_dispatch run it"
+    return False, f"the PR changes none of {triggers}; the weekly schedule and workflow_dispatch request it"
 
 
 def pr_changed_files() -> list[str]:
@@ -112,10 +113,14 @@ def main(argv: Sequence[str]) -> int:
     event_name = argv[1]
     changed = pr_changed_files() if event_name == "pull_request" else []
     run, reason = decide(event_name, changed)
-    verdict = "runs" if run else "skipped"
+    verdict = "manual check required" if run else "not requested for this change"
     # 判定 (GITHUB_OUTPUT) を先に書く: 表示のログが何で落ちても、後続 step の判定は残す
     _append("GITHUB_OUTPUT", f"run={'true' if run else 'false'}\n")
-    _append("GITHUB_STEP_SUMMARY", f"**Non-ASCII real-model regression (#377)**: {verdict} — {reason}\n\n")
+    _append(
+        "GITHUB_STEP_SUMMARY",
+        "**CPU-only CI. GPU checks: NOT RUN.** See `docs/development/self-hosted-runners.md`.\n\n"
+        f"**Non-ASCII real-model regression (#377)**: {verdict} — {reason}\n\n",
+    )
     print(_ascii_log(f"non-ASCII real-model regression: {verdict} ({reason})"))
     return 0
 

@@ -516,7 +516,7 @@ def test_stream_transcriber():
 # Mock 統合テスト（CI 環境）
 uv run python -m pytest tests/integration/realtime/test_mock_realtime_flow.py -v
 
-# E2E テスト（self-hosted runners、SileroVAD + 実エンジン）
+# E2E テスト（Windows の GitHub ホスト、SileroVAD + CPU 実エンジン）
 LIVECAP_ENABLE_REALTIME_E2E=1 uv run python -m pytest tests/integration/realtime/test_e2e_realtime_flow.py -v
 ```
 

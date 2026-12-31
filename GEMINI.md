@@ -81,10 +81,10 @@ Integration tests (`tests/integration`) require a working FFmpeg binary.
 - **Platform Support**:
     - Primary: Linux (Ubuntu)
     - Secondary: Windows (Support actively being improved, see `.github/workflows/core-tests-windows.yml`)
-    - **Self-Hosted Runners**: Used for GPU-dependent tests. CI flows are designed to be runner-agnostic where possible (avoiding `sudo`, `choco`, or `shell: bash` strict dependencies).
+    - **CI**: Public workflows use GitHub-hosted CPU runners only.
 
 ## Critical Context for AI Agents
 
-- **Self-Hosted CI**: When modifying CI workflows, remember that self-hosted runners (especially Windows) might be non-ephemeral and lack admin privileges. Use portable tool installation strategies (like the `setup-livecap-ffmpeg` action) rather than system package managers.
+- **GPU validation**: Test reviewed commits separately (`docs/development/self-hosted-runners.md`).
 - **Windows Paths**: Always handle path separators carefully. Python's `pathlib` is preferred over string manipulation.
 - **Lockfile**: `uv.lock` is the source of truth for dependencies. Update it via `uv sync` or `uv lock` when changing `pyproject.toml`.

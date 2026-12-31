@@ -17,10 +17,8 @@ snapshot ディレクトリは要るので、無ければ skip する)。
 **token 数は pin しない** — tokenizer の更新で動くため。守りたいのは
 「auto には言語トークンが無く、明示指定にはある」という**意味**の方である。
 
-`engine_smoke` + `slow` なので通常の smoke step では収集されない。**実モデルが
-常駐する self-hosted runner で PASSED を要求する** (`engine-smoke-gpu` の
-「Run Voxtral language contract check」)。ゲートを置かないと**どこでも走らない
-テスト**になる (#409 で踏んだ形)。
+`engine_smoke` + `slow` なので通常の smoke step では収集されない。別環境の
+`run_required_tests.py voxtral-language` で各ケースの PASSED を要求する。
 """
 
 from __future__ import annotations

@@ -98,10 +98,9 @@ pytest -m realtime_e2e   # Requires LIVECAP_ENABLE_REALTIME_E2E=1
 
 ## CI Notes
 
-- Self-hosted runners (Windows RTX 4090, Linux) used for GPU tests
-- Non-ephemeral runners: avoid `sudo`, use portable installations
+- Public workflows use GitHub-hosted CPU runners only. For separate GPU tests see `docs/development/self-hosted-runners.md`.
 - `.github/actions/setup-livecap-ffmpeg`: Custom FFmpeg setup action
-- `.github/actions/setup-livecap-cuda-venv`: self-hosted Windows GPU venv (`uv sync --locked` + CUDA torch swap + CUDA check). Do not re-resolve with `uv pip install -e .[...]`
+- `.github/actions/setup-livecap-cuda-venv`: isolated GPU validation venv (`uv sync --locked` + CUDA torch swap + CUDA check). Do not re-resolve with `uv pip install -e .[...]`
 - `uv.lock` is source of truth for dependencies
 
 ## Parallel Sessions (git worktrees)

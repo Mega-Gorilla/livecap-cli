@@ -26,13 +26,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 | Qwen3-ASR の推薦が VRAM の要件 (fp32 の実測: 0.6B 3.6 GB / 1.7B 8.4 GB、#471 で測り直した値) を見るようになった — VRAM の少ない GPU では 1.7B が「超過」として沈む。品質ランクと既定は変えていない | Changed | [#470] |
 | `qwen3asr` の `model_size` 表示を実測値に (1.2GB → 1.6GB、#471 の `-hf` 版の値) | Fixed | [#470] / [#471] |
 | **VAD 最適化 / ASR ベンチマークが Qwen3-ASR に認識言語を渡すようになった** — 以前は自動言語検出のまま測っていた (CLI とは別経路) | Fixed | [#470] |
-| GPU を使う VAD 最適化 / ベンチマークの workflow が `uv.lock` から環境を作るようになった — 以前は毎回解決し直し、VAD 最適化は optuna が入らず開始できなかった | Fixed | [#470] |
+| GPU 検証用の環境構築を `uv.lock` に統一し、評価データの展開失敗時に不完全なディレクトリが残る問題を修正 | Fixed | [#470] |
 | **VAD 最適化が本番 CLI と同じ後段 (EnergyGate + confidence filter) を通した結果を評価するようになった** — 以前は後段なしの生の ASR 出力 | Changed | [#470] |
 | **parakeet_ja の `.nemo` が「破損」と誤判定されて使えなかった問題を修正** — 新規ダウンロードが毎回捨てられていた | Fixed | [#477] |
 | CI: 同じ PR に新しい push があると、古い HEAD の run が自動で取り消されるようになった | Changed | [#470] |
 | **Linux / macOS で既定 HF cache の `.nemo` を取り込めず、毎回ダウンロードし直していた問題を修正** — 残った壊れたリンクで `livecap-cli info` が落ちる問題も | Fixed | [#481] |
-| CI: 非 ASCII の実モデル回帰 (GPU job の約半分) を、PR では依存・`tests/nonascii`・`livecap_cli/paths`・GPU の action / workflow を変えたときだけ回すようにした (週次・手動では必ず回す) | Changed | [#470] |
-| CI: PR の GPU job を Windows と Linux (Ubuntu-Desktop) の self-hosted runner で分けて並べて流すようにした — 共通の venv action が Linux にも対応 | Changed | [#470] |
+| CI: 公開 workflow を GitHub ホストの CPU 専用に変更。GPU と非 ASCII 実モデルの検証を別環境に分離 | Changed | — |
 | 非 ASCII path の証拠 JSON (`benchmark_results/nonascii/`) が測定者のユーザー名を含むパスを記録していた問題を修正 — ホームは `~` に伏せる | Fixed | [#486] |
 | **発話ごとの一時 wav が残る / 消える / 作れないと止まる問題を修正** — Parakeet / Canary / WhisperS2T は書き込みの失敗で一時 wav が残り、Windows で置き場所の作成を ACL で拒否されると転写が返らなかった。Voxtral は名前が pid 固定で、同じプロセスの並行呼び出しが互いの入力を消していた。削除の失敗が ASR の本来の例外や転写結果を上書きすることもなくなった (WARNING ログだけ) | Fixed | [#419] |
 | **stdout へリダイレクトした転写結果に、韓国語や絵文字など cp932 (日本語 Windows) に無い文字があると、exit 1 で何も出なかった問題を修正** — `-o` なしの SRT と realtime の行を、常に UTF-8 (BOM なし) で書く。日本語だけの結果も cp932 ではなく UTF-8 になるので、**Windows PowerShell 5.1 の `>` / パイプでは既定のままだと日本語が文字化けする** — ファイルへは `-o` を使う | Fixed | [#385] |
@@ -47,7 +46,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 | **WhisperS2T で、長い区間の書き起こしの後ろが黙って消えていた問題を修正し、WhisperS2T の VAD を使わないようにした** — WhisperS2T は区間を最長 29 秒ずつの部分に分けて返すが、engine は最初の部分しか使っていなかった。英語の決算説明会 (66 分) で 1,515 語が消えていて、直すと CLI の WER は 23.00% から 10.74% になる (`--vad off` では 99.35% から 9.94%)。部分が 2 つ以上のときは、confidence filter が部分ごとに判定し、捨てる部分の文だけを除く。VAD は LiveCap だけが行うので、LiveCap の VAD の上に重ねていた WhisperS2T の VAD をやめ、選択肢 `use_vad` を消した (渡すと `TypeError`)。日本語は区間を最長 15 秒にしているので、この欠けの影響は小さい | Fixed | [#518] |
 | **Python 3.10 のサポートをやめた (3.11 / 3.12 が必要)** — Python 3.10 は upstream のサポートが 2026-10 に終わり、transformers 5 系 (5.21 以降) と torch の最新も 3.11 以上を要求する | Removed | [#471] |
 | 開発: Claude Code のセッションを git worktree で並べて動かす手順を `CLAUDE.md` に書き、`.worktreeinclude` と `.gitignore` を整えた | Documentation | — |
-| 開発: Linux の GPU runner (Ubuntu-Desktop) の手引きを、linger を有効にした運用 (電源投入時に runner と Desktop Commander が起動する) に合わせた | Documentation | — |
 | YODAS2 から作る長尺の評価データについて、元のデータの問題点と、手を加えた内容・残る限界を説明する文書を追加 | Documentation | [#488] |
 | 較正の script の `--help` が落ちる問題を修正 — `sweep` は常に落ち、`gen_mixed_noisy_speech` は日本語 Windows で出力をリダイレクトすると落ちていた | Fixed | [#338] |
 | ReazonSpeech の confidence filter の説明にあった数字を訂正 — 既定 `-0.40` で話し声を誤って捨てる率は 3.86% (「5.4%」と書いていた。5.4% は採用しなかった `-0.37` の値)。以前の既定 `-0.20` の 42.5% は同じ corpus の値で、その根拠を Phase 2 report に載せた | Documentation | [#334] |
@@ -193,14 +191,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### VAD 最適化の目的関数が本番 CLI と同じ後段を評価するようになった ([#470])
 
 - **Before**: `benchmarks/optimization` の目的関数 (`VADObjective`) は VAD segment を **後段なしの生の ASR 出力**で評価していた。本番の CLI / `StreamTranscriber` は EnergyGate (ASR 前、`-45 dBFS`) と confidence filter (ASR 後、既定 `on`) を必ず通すので、**本番では字幕に出ない segment まで罰していた**。例: Qwen3-ASR (言語指定) は非音声区間に system prompt 漏れ (`"You are speech recognition."`) を出し、filter がそれを落とす — `tenvad_en_qwen3asr.json` を評価すると生の出力で WER 0.115、本番と同じ後段で 0.040
-- **After**: `VADObjective(objective="production")` (既定) は CLI と同じ順で EnergyGate → transcribe → confidence filter (`should_reject`、`on` の判定) を通す。`--objective raw` (`VADOptimizer(objective="raw")`) で従来の評価になる。export した preset の `metadata.objective` に評価条件を記録する (key の無い既存 preset は `raw`)。EnergyGate の既定値は `livecap_cli.audio.DEFAULT_ENGINE_MIN_RMS_DBFS` / `DEFAULT_ENGINE_ENERGY_METRIC` / `DEFAULT_ENGINE_ENERGY_FRAME_MS` の 1 か所に置き、CLI・`StreamTranscriber`・VAD 最適化・`energygate_ablation` が共有する (値は不変)。Optuna の study は**評価条件 (VAD・言語・engine・`--mode`・`--objective`) ごとに分け** (名前 `{vad}_{language}_{engine}_{mode}_{objective}`)、条件を study 自身 (`user_attrs["conditions"]`) に記録する。既存の study は記録が一致するときだけ再利用し、記録の無い試行を持つ / 記録が違う study は試行を足す前にエラーで止める — 以前は名前が `{vad}_{language}` だけで、同じ保存先で `raw` → `production` と切り替えると旧 raw の試行が最良値として `objective=production` の結果・preset に出ていた。`--report` の JSON / HTML / Step Summary と比較 CSV にも engine・mode・objective を出す。`optimize-vad.yml` に `objective` 入力 (既定 `production`) を足し、CLI へ明示的に渡す (PR 本文用の report も新しい study 名で読む)
+- **After**: `VADObjective(objective="production")` (既定) は CLI と同じ順で EnergyGate → transcribe → confidence filter (`should_reject`、`on` の判定) を通す。`--objective raw` (`VADOptimizer(objective="raw")`) で従来の評価になる。export した preset の `metadata.objective` に評価条件を記録する (key の無い既存 preset は `raw`)。EnergyGate の既定値は `livecap_cli.audio.DEFAULT_ENGINE_MIN_RMS_DBFS` / `DEFAULT_ENGINE_ENERGY_METRIC` / `DEFAULT_ENGINE_ENERGY_FRAME_MS` の 1 か所に置き、CLI・`StreamTranscriber`・VAD 最適化・`energygate_ablation` が共有する (値は不変)。Optuna の study は**評価条件 (VAD・言語・engine・`--mode`・`--objective`) ごとに分け** (名前 `{vad}_{language}_{engine}_{mode}_{objective}`)、条件を study 自身 (`user_attrs["conditions"]`) に記録する。既存の study は記録が一致するときだけ再利用し、記録の無い試行を持つ / 記録が違う study は試行を足す前にエラーで止める — 以前は名前が `{vad}_{language}` だけで、同じ保存先で `raw` → `production` と切り替えると旧 raw の試行が最良値として `objective=production` の結果・preset に出ていた。`--report` の JSON / HTML / Step Summary と比較 CSV にも engine・mode・objective を出す
 - **Migration**: 既存 preset は変えない。従来と同じ条件で最適化し直すときは `--objective raw` を付ける。既存の `studies.db` にある 2026-11 より前の study (`{vad}_{language}`) は再利用されず新しい study で始まる (旧 study は残るので、要らなければ `optuna delete-study` で消す)
 - **Details**: [#470]
 
 #### CI: 同じ PR の新しい push で古い run を自動で取り消すようにした ([#470])
 
 - **Before**: どの workflow にも `concurrency` が無く、PR に push するたびに古い HEAD の run も最後まで走っていた。self-hosted の GPU runner は 1 台だけなので、置き換え済みの Integration Tests (GPU job 20〜25 分) が新しい HEAD の GPU job を待たせていた (PR の GPU job の待ちは 11〜102 分)
-- **After**: `core-tests.yml` / `core-tests-windows.yml` / `integration-tests.yml` に `concurrency` を設定した。group は PR 番号ごとで、新しい run が来たら古い run を取り消す。PR 以外 (main への push / 週次 schedule / workflow_dispatch) は `run_id` が group なので取り消さない。手動専用の GPU workflow (`optimize-vad.yml` / `benchmark-*.yml`) には付けない (夜間に複数投入して順に流すため)。方針は `tests/ci/test_workflow_concurrency.py` が固定する
+- **After**: `core-tests.yml` / `core-tests-windows.yml` / `integration-tests.yml` に `concurrency` を設定した。group は PR 番号ごとで、新しい run が来たら古い run を取り消す。PR 以外 (main への push / 週次 schedule / workflow_dispatch) は `run_id` が group なので取り消さない。方針は `tests/ci/test_workflow_concurrency.py` が固定する
 - **Migration**: none (CI のみ)
 - **Details**: [#470]
 
@@ -211,19 +209,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Migration**: 以前の fp32 で動かしたい場合は `EngineFactory.create_engine(..., dtype="float32")` を渡す。CPU と Ampere より前の GPU では dtype は変わらない (fp32 のまま)。canary は dtype によらず VRAM が約半分になった (CPU で復元してから移すため)
 - **Details**: `docs/research/torch-engines-bf16-2026-11.md`、[#470]
 
-#### CI: 非 ASCII の実モデル回帰を、PR では関係する変更のときだけ回すようにした ([#470])
+#### CI: 公開 workflow を GitHub ホストの CPU 専用に変更
 
-- **Before**: Integration Tests の `engine-smoke-gpu` (約 28 分) は、PR のたびに非 ASCII の実モデル回帰 (#377、約 13 分) を回していた。self-hosted の GPU runner は 1 台なので、PR が続くと待ち行列になる (2026-11-10 は 04:43〜08:04 に 7 本の GPU run が並び、空きは 11 分だけ。PR #480 の run は 34 分待った)
-- **After**: PR では、依存 (`pyproject.toml` / `uv.lock`)・`tests/nonascii/**`・`livecap_cli/paths/**`・`.github/actions/**`・`integration-tests.yml`・判定 script を変えたときだけ回す。週次の schedule と workflow_dispatch では必ず回す。実モデル tier が見るのはネイティブライブラリの非 ASCII path の扱いで、変えるのは依存と境界の helper である。呼び出し側の配線は cheap tier (Core Tests で毎 PR) が固定する。判定は `.github/scripts/nonascii_regression_scope.py` に置き、回したか / 飛ばしたかと理由を job の Step Summary に出す
-- **Migration**: none (CI のみ)。engine の非 ASCII 経路を変える PR で実モデルでも確かめたいときは、その branch で Integration Tests を手動実行する
-- **Details**: `docs/testing/README.md`、[#470]
-
-#### CI: PR の GPU job を Windows と Linux の self-hosted runner で分けて並べて流すようにした ([#470])
-
-- **Before**: self-hosted の GPU runner は Windows 1 台だけで、PR ごとの GPU job (engine smoke + Windows 固有の確認) を順番に流していた。Linux runner は 17b359a で外していた (未登録 runner 宛の job が 24 時間 queue に残り、PR check が赤くなっていたため)。GPU の venv を作る `setup-livecap-cuda-venv` は Windows (PowerShell) 専用だった
-- **After**: Ubuntu-Desktop (RTX 4070 Ti 12 GB、labels `self-hosted,Linux,X64,gpu`) の job `engine-smoke-gpu-linux` を足した。PR では、Voxtral 以外の engine smoke と ReazonSpeech cache identity (#409) を Linux が、Voxtral の smoke (16 GB 要) と Windows 固有の確認 (#418 / #422 / #462 / #379 / #377) を Windows が受け持ち、並べて流す。schedule / workflow_dispatch では Windows が全部を流す。Linux の job は repo 変数 `LIVECAP_ENABLE_LINUX_GPU_SMOKE=1` のときだけ作る — runner を止めている間 (Ubuntu-Desktop で長い GPU 作業をする間) や外したときは変数を戻せば、Windows が全部を流し、queue に残る job も出ない。`setup-livecap-cuda-venv` の手順を `setup_cuda_venv.py` に移し、Windows / Linux の両方で同じ手順を使う (Windows の動作は同じ)。warm (`warm_engine_caches.py`) と「指定した test の PASSED を要求する」gate (`run_required_tests.py`) も `.github/scripts/` に置き、両方の job で共有する。step 名の `#` が YAML のコメントになって `Run PyTorch runtime GPU checks (#422 kernel cache /` で切れていたのも直した
-- **Migration**: none (CI のみ)。Linux runner の登録・停止・再開の手順は `docs/development/self-hosted-runners.md`
-- **Details**: `docs/development/self-hosted-runners.md`、`docs/testing/README.md`、[#470]
+- **Before**: Windows の統合テスト、GPU 検証とベンチマークは self-hosted runner を要求し、登録解除後もジョブが待機する構成だった
+- **After**: Windows と Ubuntu の統合テストを GitHub ホストで実行する。Windows のリアルタイム E2E、Ubuntu の WhisperS2T スモークは CPU で必須ケースの成功を確認する。GPU は未実施と明示し、非 ASCII 実モデル回帰は手動確認の要否だけを表示する
+- **Migration**: GPU の検証・ASR / VAD ベンチマーク・最適化は確認済み SHA で別途実行する。旧ランナー確認、成果物の自動アップロード、プリセットの自動 PR 作成は廃止。必須チェックに旧ジョブ名を指定している場合は設定を見直す。CLI の動作変更はない
+- **Details**: [テストガイド](docs/testing/README.md)、[GPU 検証手順](docs/development/self-hosted-runners.md)
 
 #### ベンチマークの採点の正規化を広げた (字幕の書式、Whisper の英語の正規化) ([#488])
 
@@ -370,11 +361,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Migration**: none (API の互換は保たれる)。Qwen3-ASR のベンチマーク / VAD 最適化の結果は以前と条件が変わる — 既存の 0.6B preset の評価値は #470 Phase 2 で取り直す
 - **Details**: [#470]
 
-#### GPU を使う VAD 最適化 / ベンチマークの workflow が `uv.lock` と別の環境を作っていた問題を修正 ([#470])
+#### GPU 検証の環境構築と評価データの展開を修正 ([#470])
 
 - **Before**: `optimize-vad.yml` / `benchmark-asr.yml` / `benchmark-vad.yml` は cu124 の torch を入れた後に `uv pip install -e .[...]` で**毎回依存を解決し直していた** (#379 で `integration-tests.yml` だけ直した方式の残り)。optuna はどの extra 指定にも入っておらず、解決し直した `nemo-toolkit` の依存で偶然入っていただけだったため、`nemo-toolkit 2.4.1` になって **VAD 最適化が開始時に `No module named optuna` で止まる**状態だった。torch も制約が無ければ lock (2.9.1) と別の版が入り得た。`benchmark-asr.yml` は Qwen3-ASR / Voxtral の extra を入れておらず、その engine を測れなかった
-- **After**: 4 つの GPU workflow (Integration Tests の Windows GPU job を含む) が共通の composite action `.github/actions/setup-livecap-cuda-venv` で venv を作る — `uv sync --locked` (lock どおり) → lock の CPU 版 torch を**同じ版の** CUDA build (cu128) へ差し替え → CUDA が使えなければ失敗。VAD 最適化は `optimization` extra を明示し、`benchmark-asr` / `benchmark-vad` は全 engine の extra を入れる。`optimize-vad.yml` に `create_pr` 入力 (既定 `true`) を足し、`false` で preset の PR を作らない smoke 実行ができる。`scripts/download_benchmark_assets.py` は展開した corpus を同じ親の `.part` へ copy してから `os.replace` で置く — 以前の `shutil.move` は展開直後のファイルがロックされていると temp 側の削除で例外になり (runner の永続 cache を作り直した直後に発生)、途中で落ちた dir を次回は完成品として扱い得た
-- **Migration**: none (CI のみ)
+- **After**: Windows / Linux 共通の `setup_cuda_venv.py` で `uv sync --locked` の後に同じ版の CUDA build へ差し替え、CUDA の動作を確認する。`scripts/download_benchmark_assets.py` は展開した corpus を同じ親の `.part` へ copy してから `os.replace` で置く — 以前の `shutil.move` は展開直後のファイルがロックされていると temp 側の削除で例外になり (runner の永続 cache を作り直した直後に発生)、途中で落ちた dir を次回は完成品として扱い得た
+- **Migration**: VAD 最適化には `optimization` extra を指定する。[GPU 検証手順](docs/development/self-hosted-runners.md) 参照
 - **Details**: [#470]
 
 #### `qwen3asr` の `model_size` が実際より小さく表示されていた問題を修正 ([#470])
@@ -398,11 +389,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **追加**: `CLAUDE.md` に "Parallel Sessions (git worktrees)" の節。セッションはリポジトリの直下から Worktree を有効にして始める (リポジトリでないフォルダでは worktree を作れず、共有のフォルダを編集してしまう)、1 つの作業に 1 つのセッション・ブランチ・PR、worktree からのテストの動かし方 (本体の venv を worktree の直下から `python -m pytest` で使う)、`git stash` を使わない、マージ後の片付け
 - **追加**: `.worktreeinclude` (worktree へ `.claude/settings.local.json` を写す)。`.gitignore` に `.claude/worktrees/`
-- 実行時の動作は変わらない
-
-#### 開発: Linux の GPU runner の手引きを、linger を有効にした運用に合わせる
-
-- **変更**: [`docs/development/self-hosted-runners.md`](docs/development/self-hosted-runners.md) の「注意」。Ubuntu-Desktop で `loginctl enable-linger` を有効にした (Desktop Commander を電源投入時につなぐため) ので、user service の runner も電源を入れるとログインなしで起動し、ログアウトしても動き続ける。以前は「ログインしている間だけ動く」と書いていた。runner は `enable` のままなので、`stop` で止めたまま再起動しても起動し、止め直すまでの間にキューで待っていた Linux の GPU の job を拾う (repo 変数を `0` にしても、待っている job は取り消されない)。そのため、再起動をまたいで GPU を空けておくときは、再起動の前に `systemctl --user disable --now` で自動起動も外し、終わったら `enable --now` → runner がオンラインか確かめる → repo 変数を `1` に戻す手順を足した。Desktop Commander の user service も書いた
 - 実行時の動作は変わらない
 
 #### YODAS2 長尺評価データの説明を追加 ([#488])

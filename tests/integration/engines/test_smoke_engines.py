@@ -79,7 +79,7 @@ CASES: list[EngineSmokeCase] = [
     # CPU Tests (GitHub-hosted runners)
     # ==========================================================================
     # ReazonSpeech on CPU is disabled due to sherpa-onnx/onnxruntime ABI issues on hosted runners.
-    # See PR #34 for details. It is tested on GPU self-hosted runners instead.
+    # See PR #34 for details. It is tested separately with the GPU suites.
     EngineSmokeCase(
         id="whispers2t_cpu_en",
         engine="whispers2t",
@@ -89,7 +89,7 @@ CASES: list[EngineSmokeCase] = [
         model_size="base",
     ),
     # ==========================================================================
-    # GPU Tests - Japanese Engines (self-hosted runners)
+    # GPU Tests - Japanese Engines
     # ==========================================================================
     EngineSmokeCase(
         id="reazonspeech_gpu_ja",
@@ -110,7 +110,7 @@ CASES: list[EngineSmokeCase] = [
     # Note: whispers2t_base_gpu_ja removed - WhisperS2T Base has low accuracy for Japanese
     # compared to dedicated Japanese engines (ReazonSpeech, Parakeet JA)
     # ==========================================================================
-    # GPU Tests - English Engines (self-hosted runners)
+    # GPU Tests - English Engines
     # ==========================================================================
     EngineSmokeCase(
         id="whispers2t_base_gpu_en",
@@ -160,7 +160,7 @@ CASES: list[EngineSmokeCase] = [
         use_engine_default_language=True,
     ),
     # ==========================================================================
-    # GPU Tests - WhisperS2T Variants (self-hosted runners)
+    # GPU Tests - WhisperS2T Variants
     # ==========================================================================
     EngineSmokeCase(
         id="whispers2t_tiny_gpu_en",

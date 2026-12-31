@@ -1,4 +1,4 @@
-"""Load each engine once so the persistent models root holds its model (Integration Tests GPU jobs).
+"""Load each engine once so the persistent models root holds its model.
 
 Usage::
 
@@ -9,7 +9,7 @@ Targets are the keys of ``TARGETS``. A failed load is printed as ``SKIP`` and do
 not fail the step - the tests that need the model decide (most of them require
 ``PASSED``). Each engine is cleaned up before the next one so VRAM does not pile up.
 
-Both GPU runners use this (Windows: every target; Linux: everything but Voxtral,
+Run separately on reviewed commits (Windows: every target; Linux: everything but Voxtral,
 which needs 16 GB). Notes on targets:
 
 * ``reazonspeech-int8``: the #409 cache identity check needs both the int8 and the

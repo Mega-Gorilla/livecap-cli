@@ -1,10 +1,4 @@
-"""Integration Tests の GPU job を Windows と Linux の self-hosted runner で分けて流す。
-
-self-hosted の GPU runner が Windows 1 台だけだった頃は、PR ごとの GPU job (約 28 分) が順番待ちに
-なっていた (2026-11-10 実測)。PR では OS に依らない engine smoke を Linux (Ubuntu-Desktop、12 GB)
-へ移し、Windows は Voxtral (16 GB 要) と Windows 固有の確認だけにする。Linux の job は repo 変数で
-止められ、止めている間は Windows が全部を流す。warm と「PASSED の要求」は両 job で共有する。
-"""
+"""CPU-only Integration Tests and separate, required-PASS GPU checks."""
 
 from __future__ import annotations
 
@@ -19,7 +13,6 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = REPO_ROOT / ".github" / "scripts"
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "integration-tests.yml"
-LINUX_VAR = "vars.LIVECAP_ENABLE_LINUX_GPU_SMOKE == '1'"
 
 
 def _load(name: str):
@@ -64,6 +57,10 @@ class TestRunRequiredTests:
         output = "test_a PASSED\ntest_b SKIPPED (no model)\n"
         assert required.missing_passes(output, ["test_a", "test_b", "test_c"]) == ["test_b", "test_c"]
 
+    def test_required_passes_match_complete_test_names(self):
+        output = "tests/a.py::C::test_b[value] PASSED [ 50%]\ntests/a.py::test_other_test_a PASSED [100%]"
+        assert required.missing_passes(output, ["test_a", "test_b[value]"]) == ["test_a"]
+
     def _fake_pytest(self, monkeypatch, *, code: int, stdout: str):
         def run(command, **kwargs):
             assert command[1:3] == ["-m", "pytest"]
@@ -76,10 +73,14 @@ class TestRunRequiredTests:
         self._fake_pytest(monkeypatch, code=0, stdout="\n".join(f"{t} PASSED" for t in tests))
         assert required.main(["run", "reazonspeech-cache-identity"]) == 0
 
-    def test_green_exit_with_a_skip_still_fails(self, monkeypatch):
+    @pytest.mark.parametrize("suite", required.SUITES)
+    def test_green_exit_with_a_skip_still_fails(self, monkeypatch, suite):
         """exit 0 でも、要求した test が PASSED していなければ落とす (skip が黙って緑にならない)。"""
-        self._fake_pytest(monkeypatch, code=0, stdout="1 skipped")
-        assert required.main(["run", "reazonspeech-cache-identity"]) == 1
+        _, _, tests = required.SUITES[suite]
+        assert tests
+        output = "\n".join(f"{t} PASSED" for t in tests[:-1]) + f"\n{tests[-1]} SKIPPED"
+        self._fake_pytest(monkeypatch, code=0, stdout=output)
+        assert required.main(["run", suite]) == 1
 
     def test_pytest_failure_is_propagated(self, monkeypatch):
         self._fake_pytest(monkeypatch, code=3, stdout="")
@@ -89,67 +90,37 @@ class TestRunRequiredTests:
         assert required.main(["run", "nope"]) == 2
 
 
-class TestLinuxJob:
-    def test_runs_only_when_both_variables_enable_it(self, jobs):
-        """runner を止めている間 / 外したときは変数を 1 以外にする。job が作られなければ queue に残らない。"""
-        condition = jobs["engine-smoke-gpu-linux"]["if"]
-        assert "vars.LIVECAP_ENABLE_GPU_SMOKE == '1'" in condition
-        assert LINUX_VAR in condition
-
-    def test_targets_the_linux_gpu_runner(self, jobs):
-        assert jobs["engine-smoke-gpu-linux"]["runs-on"] == ["self-hosted", "linux", "gpu"]
-
-    def test_skips_voxtral(self, jobs):
-        """Voxtral の smoke は min_vram_gb=16。12 GB では skip になり、LIVECAP_REQUIRE_ENGINE_SMOKE で落ちる。"""
-        job = jobs["engine-smoke-gpu-linux"]
-        smoke = _step(job, "Run engine smoke tests (GPU / self-hosted, Linux)")["run"]
-        assert '-k "not voxtral"' in smoke
-        warmed = _step(job, "Warm engine caches (GPU / self-hosted, Linux)")["run"].split()
-        assert "voxtral" not in warmed
-        assert set(warmed[2:]) == set(warm.TARGETS) - {"voxtral"}
-
-    def test_builds_the_venv_from_the_lock(self, jobs):
-        sync = _step(jobs["engine-smoke-gpu-linux"], "Sync dependencies (Linux)")
-        assert sync["uses"] == "./.github/actions/setup-livecap-cuda-venv"
-
-    def test_runs_the_reazonspeech_cache_identity_gate(self, jobs):
-        step = _step(jobs["engine-smoke-gpu-linux"], "Run ReazonSpeech cache identity check (#409)")
-        assert "run_required_tests.py reazonspeech-cache-identity" in step["run"]
+def test_cpu_pipeline_covers_both_platforms_and_requires_windows_realtime(jobs):
+    pipeline = jobs["transcription-pipeline"]
+    assert pipeline["runs-on"] == "${{ matrix.os }}"
+    assert set(pipeline["strategy"]["matrix"]["os"]) == {"ubuntu-latest", "windows-latest"}
+    step = _step(pipeline, "Require realtime E2E (Windows CPU)")
+    assert step["if"] == "runner.os == 'Windows'"
+    assert step["env"]["LIVECAP_ENABLE_REALTIME_E2E"] == "1"
+    assert step["env"]["LIVECAP_REQUIRE_REALTIME_E2E"] == "1"
+    assert "run_required_tests.py realtime-cpu" in step["run"]
 
 
-class TestWindowsJob:
-    def test_linux_takes_the_smoke_only_on_prs_with_linux_enabled(self, jobs):
-        expression = jobs["engine-smoke-gpu"]["env"]["LIVECAP_LINUX_TAKES_SMOKE"]
-        assert "github.event_name == 'pull_request'" in expression
-        assert LINUX_VAR in expression
+def test_cpu_smoke_is_required(jobs):
+    job = jobs["engine-smoke-cpu"]
+    assert job["runs-on"] == "ubuntu-latest"
+    step = _step(job, "Require WhisperS2T CPU smoke")
+    assert step["env"]["LIVECAP_REQUIRE_ENGINE_SMOKE"] == "1"
+    assert "run_required_tests.py smoke-cpu" in step["run"]
 
-    def test_smoke_narrows_to_voxtral_only_when_linux_takes_the_rest(self, jobs):
-        run = _step(jobs["engine-smoke-gpu"], "Run engine smoke tests (GPU / self-hosted, Windows)")["run"]
-        assert "LIVECAP_LINUX_TAKES_SMOKE -eq 'true'" in run
-        assert "'-k', 'voxtral'" in run
-        pytest_line = next(line for line in run.splitlines() if "python -m pytest" in line)
-        assert "@select" in pytest_line, "絞り込みを pytest に渡していない"
 
-    def test_reazonspeech_gate_moves_to_linux_with_the_smoke(self, jobs):
-        step = _step(jobs["engine-smoke-gpu"], "Run ReazonSpeech cache identity check (#409)")
-        assert "env.LIVECAP_LINUX_TAKES_SMOKE != 'true'" in step["if"]
-        assert "run_required_tests.py reazonspeech-cache-identity" in step["run"]
-
-    def test_warms_every_target(self, jobs):
-        run = _step(jobs["engine-smoke-gpu"], "Warm engine caches (GPU / self-hosted, Windows)")["run"]
-        assert "warm_engine_caches.py all" in run
-
-    @pytest.mark.parametrize(
-        "name",
-        [
-            "Run Voxtral language contract check (#418)",
-            "Run PyTorch runtime GPU checks (#422 kernel cache / #462 CUDA memory release)",
-            "Run NeMo non-ASCII %TEMP% mitigation check (#379)",
-        ],
-    )
-    def test_windows_only_checks_stay_unconditional(self, jobs, name):
-        """Voxtral (16 GB) と Windows 固有の確認は、Linux の有無に関係なく Windows で回す。"""
-        assert _step(jobs["engine-smoke-gpu"], name)["if"] == "runner.os == 'Windows'"
+def test_manual_gpu_gates_are_preserved():
+    assert len(required.SUITES["nonascii"][2]) == 11
+    assert len(required.SUITES["windows-runtime"][2]) == 7
+    assert len(required.SUITES["voxtral-language"][2]) == 5
+    assert len(required.SUITES["nemo-temp"][2]) == 2
+    _, linux_args, linux_tests = required.SUITES["smoke-linux-gpu"]
+    _, _, windows_tests = required.SUITES["smoke-windows-gpu"]
+    assert "not voxtral" in linux_args
+    assert set(windows_tests) - set(linux_tests) == {
+        "test_engine_smoke_with_real_audio[voxtral_gpu_en]",
+        "test_engine_smoke_with_real_audio[voxtral_gpu_default_language]",
+    }
 
 
 def test_scripts_are_in_the_pull_request_paths():

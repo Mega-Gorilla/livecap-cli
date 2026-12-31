@@ -1,12 +1,4 @@
-"""GitHub Actions の concurrency 方針を固定する。
-
-* **PR で起動する workflow**: 同じ PR に新しい push があったら古い HEAD の run を取り消す。
-  self-hosted の GPU runner は 1 台だけで、置き換え済みの run (GPU job 20〜25 分) が新しい
-  HEAD の GPU job を待たせていた (手で取り消した例: run 37278047769 / 42556993911)。
-  PR 以外 (main への push / schedule / workflow_dispatch) は取り消さない
-* **手動専用の GPU workflow** (VAD 最適化 / ベンチマーク): 夜間に複数投入して runner で順に
-  流す使い方なので、取り消しを付けない
-"""
+"""Public workflows use hosted runners and cancel only superseded PR runs."""
 
 from __future__ import annotations
 
@@ -35,9 +27,8 @@ def _triggers(workflow: dict) -> set[str]:
     return set(on or {})
 
 
-ALL = sorted(WORKFLOWS.glob("*.yml"))
+ALL = sorted([*WORKFLOWS.glob("*.yml"), *WORKFLOWS.glob("*.yaml")])
 PR_TRIGGERED = [p for p in ALL if "pull_request" in _triggers(_load(p))]
-DISPATCH_ONLY = [p for p in ALL if _triggers(_load(p)) == {"workflow_dispatch"}]
 
 
 def test_the_expected_workflows_are_covered():
@@ -54,9 +45,19 @@ def test_pr_runs_cancel_superseded_runs_of_the_same_pr(path):
     )
 
 
-@pytest.mark.parametrize("path", DISPATCH_ONLY, ids=lambda p: p.name)
-def test_dispatch_only_workflows_never_cancel_queued_runs(path):
-    """夜間にまとめて投入した最適化 / ベンチマークが、後続の投入で取り消されない。"""
-    concurrency = _load(path).get("concurrency")
-
-    assert not (isinstance(concurrency, dict) and concurrency.get("cancel-in-progress")), path.name
+@pytest.mark.parametrize("path", ALL, ids=lambda p: p.name)
+def test_public_jobs_use_only_github_hosted_cpu_runners(path):
+    """Check the entire directory, including manual workflows and matrix jobs."""
+    workflow = _load(path)
+    hosted = {"ubuntu-latest", "windows-latest"}
+    for name, job in workflow["jobs"].items():
+        runner = job.get("runs-on")
+        if runner == "${{ matrix.os }}":
+            matrix = job["strategy"]["matrix"]
+            assert "include" not in matrix, (path.name, name)
+            labels = matrix["os"]
+            assert isinstance(labels, list) and labels, (path.name, name)
+        else:
+            labels = [runner]
+        for label in labels:
+            assert isinstance(label, str) and label in hosted, (path.name, name, label)
