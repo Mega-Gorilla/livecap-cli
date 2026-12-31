@@ -29,6 +29,9 @@
     # 実時間で流して、参照発話区間の終わりから確定字幕が出るまでを測る (DiPCo。replay/summary.md)
     python -m benchmarks.longform replay --dataset dipco --split dev --engine qwen3asr_large \\
         --max-speech-ms 15000 --audio-id S02 --audio-id S09
+    # 同じ音声を、GUI と同じく途中結果を受け取って流す (replay-interim/summary.md。上の replay/ と確定の区間を照らす)
+    python -m benchmarks.longform replay --dataset dipco --split dev --engine qwen3asr_large \\
+        --max-speech-ms 15000 --audio-id S02 --audio-id S09 --interim
 
     # EnergyGate を外した記録から、EnergyGate と filter の閾値を変えた結果を計算する (drops.json / drops.md。YODAS2 だけ)
     python -m benchmarks.longform drops --split dev --verify-dir <既定で書き起こした出力先> \\
@@ -113,6 +116,11 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--audio-id", action="append", required=True, help="流す音声 (くり返して複数を渡せる)")
     r.add_argument("--max-speech-ms", type=int, default=None, help="transcribe と同じ (結果は同じ label に分ける)")
     r.add_argument("--min-silence-ms", type=int, default=None, help="transcribe と同じ")
+    r.add_argument(
+        "--interim", action="store_true",
+        help="GUI と同じく途中結果を受け取って流す (on_interim を登録する)。ASR の回数と時間を確定と途中結果に分け、"
+        "途中結果の遅れを残す。結果は同じ label の replay-interim/ に書く (既定: CLI の realtime と同じく受け取らない)",
+    )
 
     s = sub.add_parser("score", help="採点して summary.json / summary.md を書く")
     _add_common(s, default_split="test")
@@ -159,7 +167,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "replay":
-        from .replay import replay_videos, summarize_replay
+        from .replay import replay_dir, replay_videos, summarize_replay
         from .runner import EngineSpec
 
         by_id = {v.audio_id: v for v in videos}
@@ -170,10 +178,10 @@ def main(argv: list[str] | None = None) -> int:
         spec = EngineSpec.parse(args.engine, max_speech_ms=args.max_speech_ms, min_silence_ms=args.min_silence_ms)
         replay_videos(
             spec, chosen, dataset=dataset, audio_dir=args.audio_dir or dataset.audio_dir, out_dir=out_dir,
-            device=args.device,
+            device=args.device, interim=args.interim,
         )
-        summarize_replay(out_dir / spec.label, chosen)
-        print((out_dir / spec.label / "replay" / "summary.md").read_text(encoding="utf-8"))
+        summarize_replay(out_dir / spec.label, chosen, interim=args.interim)
+        print((replay_dir(out_dir / spec.label, args.interim) / "summary.md").read_text(encoding="utf-8"))
         return 0
 
     if args.command == "drops":
