@@ -1,4 +1,4 @@
-"""Report when maintainers should run the non-ASCII real-model regression (#377).
+"""Select the Windows CPU probes and report when to run the full suite (#377).
 
 The real-model tier checks how the native libraries behave with non-ASCII paths
 and real models (sentencepiece in NeMo's untar directory, sherpa-onnx, tokenizers,
@@ -7,8 +7,8 @@ dependency stack and the boundary helpers, not ordinary engine code: whether eac
 call site goes through the helpers is pinned by the cheap tier of
 ``tests/nonascii`` (the registry / AST checks), which Core Tests runs on every PR.
 
-Public CI does not run GPU checks. A pull request matching a trigger below
-needs separate verification. The weekly and manual runs always request it.
+The same decision runs the Windows probes on CPU and requests separate
+verification of the full suite. Weekly and manual runs always select both.
 
 Usage (GitHub Actions)::
 
@@ -119,7 +119,8 @@ def main(argv: Sequence[str]) -> int:
     _append(
         "GITHUB_STEP_SUMMARY",
         "**CPU-only CI. GPU checks: NOT RUN.** See `docs/development/self-hosted-runners.md`.\n\n"
-        f"**Non-ASCII real-model regression (#377)**: {verdict} — {reason}\n\n",
+        f"**Full non-ASCII real-model regression (#377)**: {verdict} — {reason}\n\n"
+        f"Windows CPU probes: {'selected (see transcription-pipeline, model-contracts-cpu and voxtral-load-cpu)' if run else 'not selected'}.\n\n",
     )
     print(_ascii_log(f"non-ASCII real-model regression: {verdict} ({reason})"))
     return 0

@@ -97,6 +97,8 @@ class BoundarySpec:
     #: narrow path でも日本語 Windows なら通ってしまう。ACP の外側 (outside_acp)
     #: まで要求する行はここに列挙する。**足りなければ test は fail する** (skip しない)。
     required_variants: tuple[str, ...] = ()
+    # Historical raw NeMo failures are fail_silent in the evidence. In UTF-8
+    # the same ASRModel exception can name the path on stderr (test_probes).
     expected_verdict: str | None = None  # 既知の実測結果 (回帰ゲート)
     # expected_verdict がある特定 variant でのみ成立する場合にその id を書く。
     # 例: cp932 の内側にある「ユーザー」では落ちないが、cp932 の外側にある
@@ -360,6 +362,7 @@ _ENGINE_LOAD: tuple[BoundarySpec, ...] = (
             "いずれも buffer API を持つため、仮に NG なら①へ退避できる。"
         ),
         probe_id="voxtral.from_pretrained",
+        expected_verdict="pass",
         tier="real_model",
         granularity="dir",
     ),
@@ -380,6 +383,7 @@ _ENGINE_LOAD: tuple[BoundarySpec, ...] = (
             "engine.voxtral.from_pretrained が測る。"
         ),
         probe_id="transformers.autoconfig.local_dir",
+        expected_verdict="pass",
         tier="real_model",
         granularity="dir",
     ),
@@ -402,6 +406,7 @@ _ENGINE_LOAD: tuple[BoundarySpec, ...] = (
         ),
         evidence_kind="runtime",
         probe_id="voxtral.autoprocessor",
+        expected_verdict="pass",
         tier="real_model",
         granularity="dir",
         # **cjk_kana だけでは ② を名乗れない。** `ユーザー` は cp932 の内側なので、
@@ -433,6 +438,7 @@ _ENGINE_LOAD: tuple[BoundarySpec, ...] = (
         ),
         evidence_kind="runtime",
         probe_id="whispers2t.load_model",
+        expected_verdict="pass",
         tier="real_model",
         granularity="dir",
         required_variants=("cjk_kana", "outside_acp"),
@@ -478,6 +484,7 @@ _ENGINE_LOAD: tuple[BoundarySpec, ...] = (
         ),
         evidence_kind="runtime",
         probe_id="qwen3asr.from_pretrained",
+        expected_verdict="pass",
         tier="real_model",
         granularity="dir",
         required_variants=("cjk_kana", "outside_acp"),

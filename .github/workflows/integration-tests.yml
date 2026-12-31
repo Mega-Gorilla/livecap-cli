@@ -29,7 +29,24 @@ env:
   PYTHONUTF8: "1"
 
 jobs:
+  nonascii-scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.scope.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2  # Compare the PR merge commit with its first parent.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Report non-ASCII scope (GPU tests NOT RUN)
+        id: scope
+        run: python .github/scripts/nonascii_regression_scope.py "${{ github.event_name }}"
+
   transcription-pipeline:
+    needs: nonascii-scope
     strategy:
       fail-fast: false
       matrix:
@@ -67,20 +84,138 @@ jobs:
           LIVECAP_REQUIRE_REALTIME_E2E: '1'
         run: uv run --no-sync python .github/scripts/run_required_tests.py realtime-cpu
 
+      - name: Require Windows CPU kernel cache control
+        if: runner.os == 'Windows'
+        run: uv run --no-sync python .github/scripts/run_required_tests.py windows-runtime-cpu
+
+      - name: Require non-ASCII harness timeout
+        if: runner.os == 'Windows' && needs.nonascii-scope.outputs.run == 'true'
+        run: uv run --no-sync python .github/scripts/run_required_tests.py nonascii-timeout
+
+      # Reuse the managed Whisper base model populated by realtime E2E.
+      - name: Require WhisperS2T non-ASCII paths (Windows CPU)
+        if: runner.os == 'Windows' && needs.nonascii-scope.outputs.run == 'true'
+        env:
+          CUDA_VISIBLE_DEVICES: '-1'
+          LIVECAP_NONASCII_REAL_MODELS: '1'
+          LIVECAP_NONASCII_ROOT: ${{ runner.temp }}/nonascii
+        run: uv run --no-sync python .github/scripts/run_required_tests.py nonascii-cpu
+
+  # Separate the .nemo files: a restore needs room for the archive AND its contents.
+  model-contracts-cpu:
+    needs: nonascii-scope
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - model: reazonspeech
+            targets: reazonspeech reazonspeech-int8
+            extras: --extra engines-torch
+            contract: reazonspeech-cache-identity
+          - model: voxtral
+            targets: voxtral-processor
+            extras: --extra engines-torch --extra engines-voxtral --extra engines-qwen3asr
+            contract: voxtral-language
+          - model: parakeet
+            targets: parakeet
+            extras: --extra engines-torch --extra engines-nemo
+            contract: nemo-temp-parakeet
+          - model: canary
+            targets: canary
+            extras: --extra engines-torch --extra engines-nemo
+            contract: nemo-temp-canary
+    env:
+      CUDA_VISIBLE_DEVICES: '-1'
+      LIVECAP_CORE_MODELS_DIR: ${{ github.workspace }}/.ci-models
+      LIVECAP_CORE_CACHE_DIR: ${{ github.workspace }}/.ci-cache
+      LIVECAP_CORE_ASCII_STAGING_DIR: ${{ github.workspace }}/.ci-staging
+      LIVECAP_NONASCII_REAL_MODELS: '1'
+      LIVECAP_NONASCII_ROOT: ${{ github.workspace }}/.ci-probes
+      HF_HUB_DISABLE_XET: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v3
+      - uses: ./.github/actions/setup-livecap-ffmpeg
+
+      - name: Sync CPU dependencies
+        run: uv sync --locked --no-cache --python 3.12 --extra dev ${{ matrix.extras }}
+
+      - name: Prepare managed assets without inference
+        run: uv run --no-sync python .github/scripts/warm_engine_caches.py --prepare-cpu ${{ matrix.targets }}
+
+      - name: Require CPU contract
+        env:
+          HF_HUB_OFFLINE: '1'
+        run: uv run --no-sync python .github/scripts/run_required_tests.py ${{ matrix.contract }}
+
+      - name: Require ReazonSpeech CPU smoke and confidence
+        if: matrix.model == 'reazonspeech'
+        env:
+          HF_HUB_OFFLINE: '1'
+          LIVECAP_REQUIRE_ENGINE_SMOKE: '1'
+        run: uv run --no-sync python .github/scripts/run_required_tests.py reazonspeech-cpu
+
+      - name: Require non-ASCII CPU probes
+        if: needs.nonascii-scope.outputs.run == 'true'
+        env:
+          HF_HUB_OFFLINE: '1'
+        run: uv run --no-sync python .github/scripts/run_required_tests.py nonascii-${{ matrix.model }}
+
+      # The processor-only job has space for Qwen3-ASR; no inference or Voxtral weights.
+      - name: Prepare Qwen3-ASR
+        if: matrix.model == 'voxtral' && needs.nonascii-scope.outputs.run == 'true'
+        run: uv run --no-sync python .github/scripts/warm_engine_caches.py --prepare-cpu qwen3asr
+
+      - name: Require Qwen3-ASR CPU load
+        if: matrix.model == 'voxtral' && needs.nonascii-scope.outputs.run == 'true'
+        env:
+          HF_HUB_OFFLINE: '1'
+        run: uv run --no-sync python .github/scripts/run_required_tests.py nonascii-qwen3asr
+
+  # The two BF16 shards (~9.4 GB) fit separately from Qwen. Keep the source,
+  # staging and probe on the same volume for atomic publish and hardlinks.
+  voxtral-load-cpu:
+    needs: nonascii-scope
+    if: needs.nonascii-scope.outputs.run == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CUDA_VISIBLE_DEVICES: '-1'
+      LIVECAP_CORE_MODELS_DIR: ${{ github.workspace }}/.ci-models
+      LIVECAP_CORE_CACHE_DIR: ${{ github.workspace }}/.ci-cache
+      LIVECAP_NONASCII_ROOT: ${{ github.workspace }}/.ci-probes
+      LIVECAP_NONASCII_REAL_MODELS: '1'
+      HF_HUB_DISABLE_XET: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v3
+      # The Qwen extra supplies accelerate for device_map="cpu", not weights.
+      - name: Sync CPU dependencies
+        run: uv sync --locked --no-cache --python 3.12 --extra dev --extra engines-torch --extra engines-voxtral --extra engines-qwen3asr
+      - name: Prepare Voxtral weights
+        run: uv run --no-sync python .github/scripts/warm_engine_caches.py --prepare-cpu voxtral
+      - name: Require Voxtral CPU load
+        env:
+          HF_HUB_OFFLINE: '1'
+        run: uv run --no-sync python .github/scripts/run_required_tests.py nonascii-voxtral-load
+
   engine-smoke-cpu:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 2  # Compare the PR merge commit with its first parent.
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-
-      - name: Report manual verification scope (GPU tests NOT RUN)
-        run: python .github/scripts/nonascii_regression_scope.py "${{ github.event_name }}"
 
       - uses: astral-sh/setup-uv@v3
       - uses: ./.github/actions/setup-livecap-ffmpeg

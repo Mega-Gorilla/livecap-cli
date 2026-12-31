@@ -5,7 +5,7 @@
 mock で網羅する。ここは「実 recognizer でも 2 回目が同一オブジェクトとして返る」ことを
 int8 / float32 の両方で確かめるだけで、**全組合せを実モデルで回さない**。
 
-モデルが無ければ skip する。別環境の `run_required_tests.py reazonspeech-cache-identity` で
+モデルが無ければ skip する。Windows CPU の `run_required_tests.py reazonspeech-cache-identity` で
 各ケースの PASSED を要求する。
 engine_smoke + slow なので通常の smoke step では収集されず、ゲートを置かないと
 **どこでも走らないテスト**になる。**`sherpa-onnx` の importorskip は置かない** —

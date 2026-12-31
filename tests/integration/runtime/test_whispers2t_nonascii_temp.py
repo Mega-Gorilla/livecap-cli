@@ -56,12 +56,20 @@ _CHILD = textwrap.dedent(
         from livecap_cli.runtime import current_pytorch_runtime
 
         engine = EngineFactory.create_engine(
-            "whispers2t", device="auto", model_size="base", language="en"
+            "whispers2t", device="cuda", model_size="base", language="en",
+            allow_cpu_fallback=False,
         )
+        # The child must actually select CUDA. A cuDNN retry could restore
+        # engine.device afterwards, so a post-transcribe check alone is insufficient.
+        out["device"] = engine.device
+        if engine.device != "cuda":
+            raise RuntimeError(f"CUDA required, got {engine.device}")
         decision = current_pytorch_runtime()
         out["kernel_cache"] = None if decision is None else decision.kernel_cache
         out["source"] = None if decision is None else decision.source
         engine.load_model()
+        if engine.device != "cuda":
+            raise RuntimeError(f"Model loaded on {engine.device} instead of CUDA")
         result = engine.transcribe(audio, sample_rate)
         text = (result.text or "").strip()
         out["ok"] = bool(text)
@@ -140,6 +148,7 @@ def test_transcribe_succeeds_with_non_ascii_temp(tmp_path: Path) -> None:
 
     result = _run_child(temp_root)
 
+    assert result.get("device") == "cuda", result
     # **前提の確認。** 注入が効いていなければこのテストは何も検証していない。
     assert not str(result["tempdir"]).isascii(), (
         f"子プロセスの %TEMP% が ASCII のまま: {result['tempdir']!r}"

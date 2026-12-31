@@ -17,7 +17,7 @@ snapshot ディレクトリは要るので、無ければ skip する)。
 **token 数は pin しない** — tokenizer の更新で動くため。守りたいのは
 「auto には言語トークンが無く、明示指定にはある」という**意味**の方である。
 
-`engine_smoke` + `slow` なので通常の smoke step では収集されない。別環境の
+`engine_smoke` + `slow` なので通常の smoke step では収集されない。Windows CPU の
 `run_required_tests.py voxtral-language` で各ケースの PASSED を要求する。
 """
 
@@ -46,6 +46,9 @@ def _local_model_dir() -> Path | None:
     engine.model_name = "mistralai/Voxtral-Mini-3B-2507"
     # base_engine.py:256 と同じく **engine 名を渡さない** models root を使う
     path = engine._get_local_model_path(get_models_dir())
+    if not (path / "tekken.json").is_file():
+        # Hosted CPU uses a separate, weights-free processor fixture.
+        path = path.with_name(path.name + "-processor")
     return path if (path / "tekken.json").is_file() else None
 
 
@@ -56,7 +59,7 @@ def processor():
     model_dir = _local_model_dir()
     if model_dir is None:
         pytest.skip("Voxtral の実 snapshot が無い")
-    return AutoProcessor.from_pretrained(str(model_dir))
+    return AutoProcessor.from_pretrained(str(model_dir), local_files_only=True)
 
 
 def _prompt(processor, language) -> str:

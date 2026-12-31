@@ -43,6 +43,7 @@ from test_smoke_engines import (  # type: ignore[import-not-found]
     _guard_gpu,
     _prepare_audio,
     _skip_or_fail,
+    _smoke_param,
 )
 
 #: **production 設定から引く。** ここで数値を複製すると、閾値が再調整されたときに
@@ -51,7 +52,7 @@ from test_smoke_engines import (  # type: ignore[import-not-found]
 REJECT_THRESHOLD = FilterConfig().avg_logprob_thresholds["reazonspeech"]
 
 _REAZONSPEECH_CASES = [
-    pytest.param(case, marks=pytest.mark.gpu) if case.requires_gpu else pytest.param(case)
+    _smoke_param(case)
     for case in CASES
     if case.engine == "reazonspeech"
 ]

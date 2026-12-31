@@ -31,7 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 | **parakeet_ja の `.nemo` が「破損」と誤判定されて使えなかった問題を修正** — 新規ダウンロードが毎回捨てられていた | Fixed | [#477] |
 | CI: 同じ PR に新しい push があると、古い HEAD の run が自動で取り消されるようになった | Changed | [#470] |
 | **Linux / macOS で既定 HF cache の `.nemo` を取り込めず、毎回ダウンロードし直していた問題を修正** — 残った壊れたリンクで `livecap-cli info` が落ちる問題も | Fixed | [#481] |
-| CI: 公開 workflow を GitHub ホストの CPU 専用に変更。GPU と非 ASCII 実モデルの検証を別環境に分離 | Changed | — |
+| CI: 公開 workflow を GitHub ホストの CPU 専用に変更。Windows の実モデル検証を残し、GPU 検証を別環境に分離 | Changed | — |
 | 非 ASCII path の証拠 JSON (`benchmark_results/nonascii/`) が測定者のユーザー名を含むパスを記録していた問題を修正 — ホームは `~` に伏せる | Fixed | [#486] |
 | **発話ごとの一時 wav が残る / 消える / 作れないと止まる問題を修正** — Parakeet / Canary / WhisperS2T は書き込みの失敗で一時 wav が残り、Windows で置き場所の作成を ACL で拒否されると転写が返らなかった。Voxtral は名前が pid 固定で、同じプロセスの並行呼び出しが互いの入力を消していた。削除の失敗が ASR の本来の例外や転写結果を上書きすることもなくなった (WARNING ログだけ) | Fixed | [#419] |
 | **stdout へリダイレクトした転写結果に、韓国語や絵文字など cp932 (日本語 Windows) に無い文字があると、exit 1 で何も出なかった問題を修正** — `-o` なしの SRT と realtime の行を、常に UTF-8 (BOM なし) で書く。日本語だけの結果も cp932 ではなく UTF-8 になるので、**Windows PowerShell 5.1 の `>` / パイプでは既定のままだと日本語が文字化けする** — ファイルへは `-o` を使う | Fixed | [#385] |
@@ -212,7 +212,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### CI: 公開 workflow を GitHub ホストの CPU 専用に変更
 
 - **Before**: Windows の統合テスト、GPU 検証とベンチマークは self-hosted runner を要求し、登録解除後もジョブが待機する構成だった
-- **After**: Windows と Ubuntu の統合テストを GitHub ホストで実行する。Windows のリアルタイム E2E、Ubuntu の WhisperS2T スモークは CPU で必須ケースの成功を確認する。GPU は未実施と明示し、非 ASCII 実モデル回帰は手動確認の要否だけを表示する
+- **After**: Windows と Ubuntu の統合テストを GitHub ホストで実行する。Windows のリアルタイム E2E、ReazonSpeech の実音声・信頼度・キャッシュ、Voxtral の言語判定、NeMo の復元、Windows の CPU FFT 対照試験、Ubuntu の WhisperS2T スモークを必須化。対象変更時・週次・手動には Windows で非 ASCII 境界 13 件（Voxtral の BF16 重みロードを含む）とハーネスのタイムアウトも検証する。必須ケースの成功を確認してから結果を表示し、GPU は未実施と明示する。別環境の WhisperS2T GPU スモークと Windows CUDA 転写は CPU への再試行を許さない
 - **Migration**: GPU の検証・ASR / VAD ベンチマーク・最適化は確認済み SHA で別途実行する。旧ランナー確認、成果物の自動アップロード、プリセットの自動 PR 作成は廃止。必須チェックに旧ジョブ名を指定している場合は設定を見直す。CLI の動作変更はない
 - **Details**: [テストガイド](docs/testing/README.md)、[GPU 検証手順](docs/development/self-hosted-runners.md)
 

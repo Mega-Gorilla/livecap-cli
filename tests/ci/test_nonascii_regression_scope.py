@@ -95,7 +95,8 @@ class TestMain:
         assert output.read_text(encoding="utf-8") == "run=true\n"
         report = summary.read_text(encoding="utf-8")
         assert "GPU checks: NOT RUN" in report
-        assert "Non-ASCII real-model regression (#377)**: manual check required" in report
+        assert "Full non-ASCII real-model regression (#377)**: manual check required" in report
+        assert "Windows CPU probes: selected" in report
         assert "manual check required" in capsys.readouterr().out
 
     @staticmethod
@@ -255,19 +256,25 @@ class TestWorkflowWiring:
     def workflow(self):
         return yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
 
-    def _steps(self, workflow):
-        return workflow["jobs"]["engine-smoke-cpu"]["steps"]
-
     def test_checkout_fetches_the_merge_parent(self, workflow):
-        checkout = self._steps(workflow)[0]
+        job = workflow["jobs"]["nonascii-scope"]
+        checkout = job["steps"][0]
         assert checkout["uses"].startswith("actions/checkout@")
         assert checkout["with"]["fetch-depth"] == 2
-
-    def test_job_reports_the_manual_scope(self, workflow):
-        steps = self._steps(workflow)
-        (scope_step,) = [step for step in steps if "nonascii_regression_scope.py" in step.get("run", "")]
+        (scope_step,) = [step for step in job["steps"] if "nonascii_regression_scope.py" in step.get("run", "")]
         assert "github.event_name" in scope_step["run"]
-        assert "if" not in scope_step
+        assert job["outputs"]["run"] == "${{ steps." + scope_step["id"] + ".outputs.run }}"
+
+    def test_windows_reuses_realtime_model_for_selected_cpu_probes(self, workflow):
+        job = workflow["jobs"]["transcription-pipeline"]
+        assert job["needs"] == "nonascii-scope"
+        steps = job["steps"]
+        (e2e,) = [s for s in steps if "run_required_tests.py realtime-cpu" in s.get("run", "")]
+        (probes,) = [s for s in steps if "run_required_tests.py nonascii-cpu" in s.get("run", "")]
+        assert probes["if"] == "runner.os == 'Windows' && needs.nonascii-scope.outputs.run == 'true'"
+        assert steps.index(e2e) < steps.index(probes)
+        assert probes["env"]["LIVECAP_NONASCII_REAL_MODELS"] == "1"
+        assert probes["env"]["CUDA_VISIBLE_DEVICES"] == "-1"
 
     def test_weekly_and_manual_scope_reports_remain_available(self, workflow):
         triggers = workflow.get("on", workflow.get(True))
@@ -282,8 +289,11 @@ class TestWorkflowWiring:
         assert any(fnmatch.fnmatch(script, pattern) for pattern in triggers["pull_request"]["paths"])
 
 
-def test_script_runs_standalone(tmp_path):
+def test_script_runs_standalone(tmp_path, monkeypatch):
     """runner は venv の python で直接実行する (標準ライブラリだけで動く)。"""
+    # The simulated dispatch must not request manual verification on a real PR.
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
     result = subprocess.run(
         [sys.executable, str(SCRIPT), "workflow_dispatch"], capture_output=True, text=True, check=False, cwd=tmp_path
     )

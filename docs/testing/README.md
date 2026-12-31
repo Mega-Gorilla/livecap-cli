@@ -56,10 +56,12 @@ uv run python -m pytest tests
 | パイプライン・リソース（FFmpeg 等） | `uv run --no-sync python -m pytest tests/integration -m "not engine_smoke and not realtime_e2e and not gpu and not slow and not network"` | `transcription-pipeline`（Linux / Windows） | 実 FFmpeg が必要 |
 | エンジン（CPU） | `uv run --no-sync python .github/scripts/run_required_tests.py smoke-cpu` | `engine-smoke-cpu`（Linux） | WhisperS2T base の実音源スモーク |
 | リアルタイム（CPU） | `uv run --no-sync python .github/scripts/run_required_tests.py realtime-cpu` | `transcription-pipeline`（Windows） | 下記の E2E 環境変数を両方 `1` にする |
-| GPU / 非 ASCII 実モデル | [別環境での検証手順](../development/self-hosted-runners.md) | 公開 CI では実行しない | 検証した SHA と結果を別に記録する |
+| WhisperS2T の非 ASCII パス（CPU） | `uv run --no-sync python .github/scripts/run_required_tests.py nonascii-cpu` | `transcription-pipeline`（Windows・対象変更時） | E2E 後に `LIVECAP_NONASCII_REAL_MODELS=1` と `CUDA_VISIBLE_DEVICES=-1` を設定 |
+| 実モデルの CPU 検証 | [下記の検証スイート](#実モデルの-cpu-検証) | `model-contracts-cpu`、`voxtral-load-cpu`（Windows） | 毎回 4 ジョブ、非 ASCII 検証時は重みロードを別ジョブで実行 |
+| GPU / 非 ASCII 実モデル全体 | [別環境での検証手順](../development/self-hosted-runners.md) | 公開 CI では実行しない | 検証した SHA と結果を別に記録する |
 
 統合テスト用の環境は `uv sync --locked --python 3.11 --extra translation --extra dev --extra engines-torch` で用意します。
-`run_required_tests.py` は指定したケースの `PASSED` を要求します。通常の pytest が成功終了しても、必須ケースが skip・未収集なら失敗します。
+`run_required_tests.py` は指定したケースの `PASSED` を要求します。通常の pytest が成功終了しても、必須ケースが skip・未収集なら失敗します。Step Summary にはこの判定後に最終結果と不足ケースを表示します。
 
 ## ターゲット別実行例
 
@@ -88,7 +90,7 @@ uv run python -m pytest tests/core/engines
 
 - すべての実音源スモークには `engine_smoke` マークが付き、GPU 必須ケースには追加で `gpu` マークが付きます。
 - GPU ケースは `LIVECAP_ENABLE_GPU_SMOKE=1` かつ CUDA 利用可のときのみ実行し、それ以外は skip。
-  - **例外**: ReazonSpeech (Windows) は CUDA が利用不可でも CPU フォールバックで実行されます。
+  - **例外**: ReazonSpeech は CPU 専用です。従来の GPU 環境用ケースとは別に、Windows の公開 CI で CPU ケースを実行します。
 - 依存不足・モデル未キャッシュ・CUDA なしでも失敗扱いにしたい場合は `LIVECAP_REQUIRE_ENGINE_SMOKE=1` を指定します。
 - GPU 用の変数は別環境でのテスト用です。公開 CI のリポジトリ変数を変更しても GPU ジョブは作られません。
 
@@ -119,7 +121,28 @@ uv run python -m pytest tests/core/engines
 
 `Integration Tests` では両 OS で CPU の統合テストを実行します。Windows ではさらに SileroVAD と WhisperS2T を使った日本語・英語のリアルタイム処理、コールバック、非同期 API を検証します。Ubuntu では別ジョブで WhisperS2T のファイル文字起こしを検証します。
 
-**緑のチェックは GPU の合格を意味しません。** `engine-smoke-cpu` の Step Summary に GPU 未実施と、非 ASCII 実モデル回帰（#377）の手動確認が必要かを表示します。PR では `.github/scripts/nonascii_regression_scope.py` がマージコミットと第 1 親の差分を判定し、週次と手動では常に確認を求めます。判定自体は実測ではありません。
+### 実モデルの CPU 検証
+
+`model-contracts-cpu` と `voxtral-load-cpu` は Windows / Python 3.12、`uv.lock` の CPU 版 PyTorch を使用します。
+`.github/scripts/warm_engine_caches.py --prepare-cpu <対象>` でモデルを用意し、取得失敗時は中断します。
+検証時は `HF_HUB_OFFLINE=1`、`CUDA_VISIBLE_DEVICES=-1`、非 ASCII 検証はさらに `LIVECAP_NONASCII_REAL_MODELS=1` を設定します。CI は `LIVECAP_CORE_ASCII_STAGING_DIR` にジョブ専用の書き込み可能な ASCII パスを指定します。NeMo の上流側の直接呼び出しにはこの対策を適用しません。
+以下は `.github/scripts/run_required_tests.py <スイート>` に渡す名前です。
+
+| 準備対象 | 毎回必須 | 非 ASCII 検証を選択したときに追加 |
+| --- | --- | --- |
+| `reazonspeech reazonspeech-int8` | `reazonspeech-cache-identity`、`reazonspeech-cpu`（日本語の実音声と信頼度） | `nonascii-reazonspeech` |
+| `voxtral-processor`（重みを含まない processor 専用ディレクトリ） | `voxtral-language` | `nonascii-voxtral`（AutoConfig・AutoProcessor）と、`qwen3asr` 取得後の `nonascii-qwen3asr` |
+| `voxtral`（重みあり。専用ジョブ `voxtral-load-cpu`） | — | `nonascii-voxtral-load`（BF16 の重みを CPU に読み込み。転写なし） |
+| `parakeet` | `nemo-temp-parakeet` | `nonascii-parakeet`（上流の展開先・モデルパスを同時または個別に変更、発話 WAV） |
+| `canary` | `nemo-temp-canary` | `nonascii-canary`（上流の展開先・モデルパスを同時に変更、発話 WAV） |
+
+`nonascii-scope` は PR のマージコミットと第 1 親の差分を判定します。対象変更時と週次・手動実行時には、上表の 11 件、Windows E2E の Whisper base を再利用する `nonascii-cpu` の 2 件（モデルパスと発話 WAV）、ハーネスのタイムアウト試験 `nonascii-timeout` の計 14 件が必須です。NeMo 上流の未対策経路では既知の失敗を再現し、本番経路は成功することを確認します。
+
+NeMo の未対策経路 3 件は、ASCII 側の成功と、非 ASCII 側の既知の `ASRModel` の `TypeError` を要求します。過去の記録は `fail_silent` ですが、UTF-8 で標準エラーにパスが残る場合は同じ例外でも `fail_loud` と記録されます。記録は書き換えず、タイムアウトや別の例外は失敗とします。
+
+Windows の `transcription-pipeline` では、上記の差分判定にかかわらず、非 ASCII のカーネルキャッシュ設定が CPU の FFT に影響しないことも毎回確認します（`windows-runtime-cpu`）。
+
+**緑のチェックは GPU の合格を意味しません。** `nonascii-scope` の Step Summary には、CPU 検証の選択とは別に、GPU 未実施と非 ASCII 実モデル回帰全体（#377）の手動確認要否を表示します。
 
 ワークフローや依存プロファイルを変更した場合は、本ドキュメントも併せて更新してください。
 

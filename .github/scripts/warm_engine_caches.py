@@ -1,9 +1,14 @@
-"""Load each engine once so the persistent models root holds its model.
+"""Prepare managed models without inference on hosted CPU, or warm a GPU cache.
 
 Usage::
 
     python .github/scripts/warm_engine_caches.py <target> [<target> ...]
     python .github/scripts/warm_engine_caches.py all
+    python .github/scripts/warm_engine_caches.py --prepare-cpu <target> [<target> ...]
+
+--prepare-cpu downloads only the required assets, never loads the models and
+fails on preparation errors. The CPU-only target ``voxtral-processor`` omits
+the weights and uses a separate directory; ``voxtral`` prepares the full model.
 
 Targets are the keys of ``TARGETS``. A failed load is printed as ``SKIP`` and does
 not fail the step - the tests that need the model decide (most of them require
@@ -14,8 +19,7 @@ which needs 16 GB). Notes on targets:
 
 * ``reazonspeech-int8``: the #409 cache identity check needs both the int8 and the
   float32 model; without int8 it skips and the gate stops working.
-* ``qwen3asr``: fills the HF hub cache. Without it the non-ASCII real-model probe
-  falls back to a download, breaking the "no network" contract of that tier.
+* ``qwen3asr``: the non-ASCII probe needs the managed model before going offline.
 """
 
 from __future__ import annotations
@@ -59,14 +63,40 @@ def _patch_uname_for_lhotse() -> None:
     os.uname = uname
 
 
-def resolve_targets(names: Sequence[str]) -> list[str]:
+def resolve_targets(names: Sequence[str], *, cpu: bool = False) -> list[str]:
     """``all`` -> every target in order; otherwise the given names, validated."""
     if list(names) == ["all"]:
         return list(TARGETS)
-    unknown = [name for name in names if name not in TARGETS]
+    choices = [*TARGETS, "voxtral-processor"] if cpu else list(TARGETS)
+    unknown = [name for name in names if name not in choices]
     if unknown or not names:
-        raise ValueError(f"unknown or missing targets {unknown or names!r}; choose from {list(TARGETS)} or 'all'")
+        raise ValueError(f"unknown or missing targets {unknown or names!r}; choose from {choices} or 'all'")
     return list(names)
+
+
+def prepare_cpu(name: str) -> None:
+    from livecap_cli import EngineFactory
+    from livecap_cli.engines.hf_cache import fetch_repo_dir
+
+    processor_only = name == "voxtral-processor"
+    engine = EngineFactory.create_engine(**TARGETS["voxtral" if processor_only else name], device="cpu")
+    manager = engine.model_manager
+    models = manager.get_models_dir()
+    if processor_only:
+        # Never publish an incomplete checkpoint at the production model path.
+        files = ("config.json", "preprocessor_config.json", "tekken.json")
+        path = engine._get_local_model_path(models)
+        fetch_repo_dir(
+            engine.model_name,
+            hub_root=manager.get_huggingface_cache_dir(),
+            staging_root=manager.get_temp_dir("downloads"),
+            destination=path.with_name(path.name + "-processor"),
+            variant="processor",
+            allow_patterns=files,
+            required=files,
+        )
+    else:
+        engine._get_or_download_model(models)
 
 
 def warm(name: str) -> bool:
@@ -95,14 +125,18 @@ def warm(name: str) -> bool:
 
 
 def main(argv: Sequence[str]) -> int:
+    cpu = len(argv) > 1 and argv[1] == "--prepare-cpu"
     try:
-        names = resolve_targets(argv[1:])
+        names = resolve_targets(argv[2:] if cpu else argv[1:], cpu=cpu)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     _patch_uname_for_lhotse()
     for name in names:
-        warm(name)
+        if cpu:
+            prepare_cpu(name)
+        else:
+            warm(name)
     return 0
 
 
